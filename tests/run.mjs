@@ -9,7 +9,8 @@ import { Engine } from '../js/engine.js';
 import { humanMove, paramsForElo } from '../js/human.js';
 import { PupilPlayer, newPupil, learnFromGame, eloOf } from '../js/pupil.js';
 import { parseRobotLine } from '../js/cynus.js';
-import { setRng, mulberry32 } from '../js/util.js';
+import { setRng, mulberry32, random } from '../js/util.js';
+import { planArrangement, START_PLACEMENT } from '../js/arrange.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 let failures = 0;
@@ -67,6 +68,37 @@ await test('robot line parser', () => {
   assert.equal(parseRobotLine('serial 14d099f4901abd2d').serial, '14d099f4901abd2d');
   assert.equal(parseRobotLine('App version: V1.3.3').version, 'V1.3.3');
   assert.equal(parseRobotLine('promotions: ----').type, 'promotions');
+});
+
+console.log('arrange');
+await test('planner restores start position from 300 random scrambles, never onto occupied squares', () => {
+  let maxMoves = 0, total = 0;
+  for (let t = 0; t < 300; t++) {
+    const pieces = expand(START_PLACEMENT).filter((x) => x !== '.');
+    const arr = Array(64).fill('.');
+    const idx = [...Array(64).keys()].sort(() => random() - 0.5);
+    pieces.forEach((p, i) => (arr[idx[i]] = p));
+    const plan = planArrangement(compress(arr));
+    assert.ok(plan.ok, 'plan ok');
+    const sim = arr.slice();
+    const at = (sq) => (8 - +sq[1]) * 8 + 'abcdefgh'.indexOf(sq[0]);
+    for (const m of plan.moves) {
+      assert.equal(sim[at(m.from)], m.piece, 'piece at from');
+      assert.equal(sim[at(m.to)], '.', 'target empty');
+      sim[at(m.to)] = m.piece; sim[at(m.from)] = '.';
+    }
+    assert.equal(compress(sim), START_PLACEMENT);
+    maxMoves = Math.max(maxMoves, plan.moves.length); total += plan.moves.length;
+  }
+  console.log(`     moves: avg ${(total / 300).toFixed(1)}, max ${maxMoves}`);
+  assert.ok(maxMoves <= 48);
+});
+await test('planner: already correct → 0 moves; missing pieces reported', () => {
+  assert.equal(planArrangement(START_PLACEMENT).moves.length, 0);
+  const r = planArrangement('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBN1');
+  assert.ok(!r.ok); assert.equal(r.missing.R, 1);
+  const r2 = planArrangement('rnbqkbnr/pppppppp/8/8/3Q4/8/PPPPPPPP/RNBQKBNR');
+  assert.equal(r2.extra.Q, 1);
 });
 
 console.log('book');

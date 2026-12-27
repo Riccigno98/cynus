@@ -42,6 +42,17 @@
     else if (cmd === 'get software version') send('App version: V1.4.3');
     else if (cmd === 'get hardware version') send('hardware version: V1');
     else if (cmd === 'get serial number') send('serial 14d099f4901abd2d');
+    else if ((m = cmd.match(/^move ([a-h][1-8])([a-h][1-8]) ([pnbrqkPNBRQK])$/))) {
+      // forced move: physical coordinates (flip must be off), no checks
+      R.status = 'moving';
+      R.forced = (R.forced || 0) + 1;
+      setTimeout(() => {
+        const g = R.game;
+        const pc = g.get(m[1]);
+        if (pc) { g.remove(m[1]); g.put(pc, m[2]); }
+        R.status = 'waiting';
+      }, 150);
+    }
     else if ((m = cmd.match(/^move ([a-h][1-8])([a-h][1-8])([qrbn])?$/))) {
       R.status = 'moving';
       setTimeout(() => {
@@ -82,5 +93,15 @@
     pressClock,
     tamper: (sq) => R.game.remove(sq),
     reset: () => { R.game = new ChessCls(); },
+    // put all 32 pieces on random squares (like after a game when you sweep them around)
+    scramble: (seed = 7) => {
+      let a = seed; const rnd = () => ((a = (a * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+      const g = R.game; const pieces = [];
+      for (const row of new ChessCls().board()) for (const s of row) if (s) pieces.push({ type: s.type, color: s.color });
+      g.clear();
+      const sqs = []; for (const f of 'abcdefgh') for (let r = 1; r <= 8; r++) sqs.push(f + r);
+      sqs.sort(() => rnd() - 0.5);
+      pieces.forEach((p, i) => g.put(p, sqs[i]));
+    },
   };
 })();

@@ -136,13 +136,19 @@ export class CynusRobot extends Emitter {
     await this.send(`move ${uci.slice(0, 4).toLowerCase()}${uci[4] ? uci[4].toLowerCase() : ''}`);
   }
 
+  // Forced move (protocol §2.2.9): no legality checks, piece letter as in FEN
+  // (upper case = white). Only ever used onto empty squares.
+  async forceMove(from, to, piece) {
+    await this.send(`move ${from}${to} ${piece}`);
+  }
+
   // Poll status until the arm has finished (returns final status or null on timeout).
   async waitIdle(timeout = 90000) {
     const t0 = Date.now();
     await sleep(1200);
     while (Date.now() - t0 < timeout) {
       const r = await this.request('get robot status', 'status', 3000).catch(() => null);
-      if (r && !['moving', 'scanning', 'thinking', 'starting'].includes(r.status)) return r.status;
+      if (r && ['waiting', 'idling', 'sleeping'].includes(r.status)) return r.status;
       await sleep(1000);
     }
     return null;

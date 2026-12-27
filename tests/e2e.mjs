@@ -40,6 +40,42 @@ const waitStatus = async (want, ms = 60000) => {
   while (Date.now() - t0 < ms) { const s = await status(); if (want.includes(s)) return s; await sleep(200); }
   throw new Error(`timeout waiting for ${want}, have ${await status()}`);
 };
+async function arrangeTest() {
+  await page.goto('http://localhost:8765/#robot', { waitUntil: 'networkidle0' });
+  await click('[data-act=connect]');
+  await page.waitForFunction(() => window.__cynus.robot.connected, { timeout: 5000 });
+  await sleep(1200);
+  const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
+  for (const [side, seed] of [['w', 7], ['b', 99]]) {
+    await page.evaluate((sd) => window.__mock.scramble(sd), seed);
+    const n = await page.evaluate(() => window.__mock.R.game.board().flat().filter(Boolean).length);
+    check(n === 32, `scrambled board has 32 pieces (seed ${seed})`);
+    await click('[data-act=arrange]');
+    await click(`.sheet [data-side=${side}]`);
+    await click('.sheet [data-x=go]');
+    await page.waitForSelector('.sheet [data-x=start]', { timeout: 10000 });
+    await sleep(300);
+    await shot(`arrange-plan-${side}`);
+    await page.click('.sheet [data-x=start]');
+    await sleep(2500);
+    await shot(`arrange-running-${side}`);
+    await page.waitForFunction(() => !window.__cynus || !document.querySelector('.sheet [data-x=cancel]'), { timeout: 240000 });
+    await sleep(500);
+    const placement = await page.evaluate(() => window.__mock.R.game.fen().split(' ')[0]);
+    const want = side === 'w' ? START : START.split('/').reverse().map((r) => r.split('').reverse().join('')).join('/');
+    check(placement === want, `robot rebuilt start position for ${side === 'w' ? 'White' : 'Black'} (${await page.evaluate(() => window.__mock.R.forced)} forced moves total)`);
+    check(await page.evaluate(() => window.__mock.R.log.every((c) => !/^move \S+ [pnbrqkPNBRQK] /.test(c))), 'no forced move ever used capture syntax');
+  }
+  // missing piece
+  await page.evaluate(() => { window.__mock.scramble(3); const g = window.__mock.R.game; const sq = g.board().flat().find((x) => x && x.type === 'n').square; g.remove(sq); });
+  await click('[data-act=arrange]');
+  await click('.sheet [data-x=go]');
+  await page.waitForSelector('.sheet [data-x=again]', { timeout: 10000 });
+  await sleep(300);
+  await shot('arrange-missing');
+  check(await page.evaluate(() => /Non vedo/.test(document.querySelector('.sheet').textContent) && /cavallo/.test(document.querySelector('.sheet').textContent)), 'missing knight reported');
+}
+
 async function lichessTest() {
   await page.goto('http://localhost:8765/#online', { waitUntil: 'networkidle0' });
   await sleep(800);
@@ -87,6 +123,7 @@ const check = (cond, msg) => { if (!cond) { errors.push('ASSERT: ' + msg); conso
 
 try {
   if (process.env.LICHESS) { await lichessTest(); throw 'done'; }
+  if (process.env.ARRANGE) { await arrangeTest(); throw 'done'; }
   await page.goto('http://localhost:8765/', { waitUntil: 'networkidle0' });
   await sleep(500);
   await shot('home');

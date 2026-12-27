@@ -5,12 +5,13 @@ import { PERSONAS, personaById, suggestPersona } from './personas.js';
 import { newPupil, eloOf, levelName, CONCEPTS, learnFromGame } from './pupil.js';
 import { GameSession } from './game.js';
 import { Board, pieceUrl } from './board.js';
-import { Chess, VAL } from './chessutil.js';
+import { Chess, VAL, rotate180, diffSquares } from './chessutil.js';
+import { planArrangement, START_PLACEMENT, describePiece, pieceWithArticle } from './arrange.js';
 import * as store from './store.js';
 import { I } from './icons.js';
 import { esc, fmtClock, logLines, onLog, sleep, log } from './util.js';
 
-const APP_VERSION = '1.0.2';
+const APP_VERSION = '1.1.0';
 const BLUEFY_URL = 'https://apps.apple.com/app/id1492822055';
 
 // ------------------------------------------------------------------ state
@@ -243,6 +244,7 @@ SCREENS.home = () => {
   <div class="top"><div><h1>${hello}</h1><div class="sub">Pronto per una partita?</div></div>
     <button class="icon-btn" data-act="go" data-arg="settings" aria-label="Impostazioni">${I.gear}</button></div>
   ${robotCard()}
+  ${S.robot.connected ? `<button class="btn block mt" data-act="arrange">${I.scan} Rimetti a posto i pezzi</button>` : ''}
   ${!CynusRobot.isSupported() ? `<div class="banner mt" data-act="bthelp">Questo browser non supporta il Bluetooth. <b>Tocca qui</b> per sapere come collegare il robot da iPhone.</div>` : ''}
   <div class="eyebrow">Modalità</div>
   <div class="mode-grid">
@@ -558,8 +560,11 @@ function showGameOverSheet(sess) {
     <div class="result-sub">${esc(sess.result || '')} · ${esc(info.reason || '')}${ch != null ? ` · il tuo livello ${S.settings.userElo} (${ch >= 0 ? '+' : ''}${ch})` : ''}</div>
     <div data-x="learn"></div>
     <div class="btn-row mt"><button class="btn" data-x="home">Menu</button>${sess.mode !== 'lichess' ? '<button class="btn primary" data-x="again">Rivincita</button>' : ''}</div>
+    ${S.robot.connected ? `<button class="btn block mt" data-x="arrange">${I.scan} Rimetti a posto i pezzi</button>` : ''}
     <button class="btn ghost block mt" data-x="pgn">${I.copy} Copia PGN</button>`,
   (el) => {
+    const arr = el.querySelector('[data-x=arrange]');
+    if (arr) arr.onclick = () => { closeSheet(); sess.destroy(); S.session = null; go('robot'); setTimeout(() => arrangeBoard(), 200); };
     el.querySelector('[data-x=home]').onclick = () => { closeSheet(); sess.destroy(); S.session = null; go(sess.mode === 'pupil' ? 'pupil' : sess.mode === 'lichess' ? 'online' : 'home'); };
     el.querySelector('[data-x=pgn]').onclick = () => { navigator.clipboard?.writeText(sess.pgn()); toast('PGN copiato'); };
     const again = el.querySelector('[data-x=again]');
@@ -816,6 +821,7 @@ SCREENS.robot = () => {
   ${on ? `
   <div class="eyebrow">Informazioni</div>
   <div class="card kv"><span>Nome</span><b>${esc(r.name || '')}</b><span>Firmware</span><b>${esc(r.info.firmware || '…')}</b><span>Hardware</span><b>${esc(r.info.hardware || '…')}</b><span>Seriale</span><b class="tiny" style="font-family:var(--mono)">${esc(r.info.serial || '…')}</b><span>Batteria</span><b>${r.battery ? `${r.battery.volts.toFixed(1)} V · ${r.battery.percent}%${r.battery.charging ? ' · in carica' : ''}` : '…'}</b></div>
+  <button class="btn primary block mt" style="height:56px" data-act="arrange">${I.scan} Rimetti a posto i pezzi</button>
   <div class="eyebrow">Controlli</div>
   <div class="card">
     <div class="field" style="margin-top:0"><span>Volume · <b data-x="volv">${S.settings.volume}</b></span><input type="range" min="0" max="100" step="5" value="${S.settings.volume}" data-x="vol"></div>
@@ -867,6 +873,152 @@ Object.assign(ACTIONS, {
   'r-audio': () => S.robot.audio('check').catch((e) => toast(e.message)),
   'copy-log': () => { navigator.clipboard?.writeText(logLines.join('\n')); toast('Registro copiato'); },
 });
+
+// ------------------------------------------------------------------ arrange pieces
+// The robot scans the board and moves every piece back to the starting position,
+// using forced moves onto empty squares only. Works in physical coordinates
+// (flip off): the robot's side is rank 8.
+const arrangeState = { side: 'w', running: false, cancel: false };
+ACTIONS.arrange = () => arrangeBoard();
+
+function arrangeTarget(side) {
+  // user plays white: white on the user's side (rank 1). User plays black: the
+  // robot plays white from its own side, so physically the position is rotated.
+  return side === 'w' ? START_PLACEMENT : rotate180(START_PLACEMENT);
+}
+
+async function arrangeBoard() {
+  if (!S.robot.connected) { toast('Collega prima il robot'); return; }
+  if (S.session && !S.session.result) { toast('Finisci o abbandona la partita in corso prima di riordinare.'); return; }
+  if (arrangeState.running) return;
+  openSheet(`<h2>Rimetti a posto i pezzi</h2>
+    <p>Lascia tutti i 32 pezzi <b>sulla scacchiera</b>, dove capita. Il robot li legge con la telecamera e li rimette nella posizione iniziale.</p>
+    <div class="small muted mb">Con quale colore giocherai?</div>
+    <div class="seg mb">${[['w', 'Bianco (dalla mia parte)'], ['b', 'Nero']].map(([v, l]) => `<button class="${arrangeState.side === v ? 'on' : ''}" data-side="${v}">${l}</button>`).join('')}</div>
+    <p class="tiny dim">I pezzi catturati che il robot ha messo fuori dalla scacchiera vanno rimessi tu su una casa libera qualsiasi: il robot non può riprenderli da lì.</p>
+    <button class="btn primary block mt" data-x="go">${I.scan} Leggi la scacchiera</button>`,
+  (el) => {
+    el.querySelectorAll('[data-side]').forEach((b) => (b.onclick = () => { arrangeState.side = b.dataset.side; el.querySelectorAll('[data-side]').forEach((x) => x.classList.toggle('on', x === b)); }));
+    el.querySelector('[data-x=go]').onclick = () => arrangeScanAndPlan();
+  });
+}
+
+function arrangeProgressSheet(title, text, { cancel = false } = {}) {
+  const b = openSheet(`<h2>${esc(title)}</h2><p data-x="txt">${text}</p><div class="board-wrap" style="max-width:300px;margin:0 auto 14px" data-x="mini"></div>
+    <div class="progress mb" data-x="barw" style="display:none"><i data-x="bar" style="width:0%"></i></div>
+    ${cancel ? '<button class="btn danger block" data-x="cancel">Ferma</button>' : ''}`,
+  (el) => { const c = el.querySelector('[data-x=cancel]'); if (c) c.onclick = () => { arrangeState.cancel = true; c.disabled = true; c.textContent = 'Mi fermo dopo questo pezzo…'; }; },
+  { dismissable: false });
+  const mini = new Board(b.querySelector('[data-x=mini]'));
+  return { el: b, mini };
+}
+
+async function arrangeScan() {
+  await S.robot.send('set flip board off'); // physical coordinates for forced moves
+  await sleep(200);
+  const r = await S.robot.scan();
+  return r.placement;
+}
+
+async function arrangeScanAndPlan() {
+  const target = arrangeTarget(arrangeState.side);
+  const ui = arrangeProgressSheet('Lettura della scacchiera…', 'Il robot sta guardando la posizione dei pezzi.');
+  let current;
+  try { current = await arrangeScan(); } catch { closeSheet(); toast('Il robot non ha risposto alla scansione. Riprova.'); return; }
+  ui.mini.set({ fen: current + ' w - - 0 1', orientation: 'w', coords: true, bad: diffSquares(current, target) });
+  const plan = planArrangement(current, target);
+  if (!plan.ok) {
+    const miss = Object.entries(plan.missing).map(([k, n]) => describePiece(k, n));
+    const extra = Object.entries(plan.extra).map(([k, n]) => describePiece(k, n));
+    closeSheet();
+    const b = openSheet(`<h2>Manca qualcosa</h2>
+      ${miss.length ? `<p><b>Non vedo:</b> ${esc(miss.join(', '))}. ${Object.values(plan.missing).reduce((a, b) => a + b, 0) === 1 ? 'Mettilo' : 'Mettili'} su una casa libera qualsiasi.</p>` : ''}
+      ${extra.length ? `<p><b>Ci sono in più:</b> ${esc(extra.join(', '))}. Toglili dalla scacchiera (per esempio la donna in più di una promozione).</p>` : ''}
+      <p class="small muted">Se i pezzi ci sono tutti, la telecamera può averne letto male uno: controlla la luce e che i pezzi siano ben centrati nelle case.</p>
+      <div class="board-wrap" style="max-width:300px;margin:0 auto 14px" data-x="mini"></div>
+      <div class="btn-row"><button class="btn" data-x="close">Chiudi</button><button class="btn primary" data-x="again">${I.scan} Ricontrolla</button></div>`,
+    (el) => { el.querySelector('[data-x=close]').onclick = () => closeSheet(); el.querySelector('[data-x=again]').onclick = () => arrangeScanAndPlan(); });
+    new Board(b.querySelector('[data-x=mini]')).set({ fen: current + ' w - - 0 1', coords: true });
+    return;
+  }
+  if (!plan.moves.length) { closeSheet(); toast('I pezzi sono già nella posizione iniziale ✓'); S.robot.display('PRONTO').catch(() => {}); return; }
+  const minutes = Math.max(1, Math.round((plan.moves.length * 12) / 60));
+  closeSheet();
+  const b = openSheet(`<h2>Pronto a riordinare</h2>
+    <p>Il robot farà <b>${plan.moves.length} spostamenti</b> (circa ${minutes} minut${minutes === 1 ? 'o' : 'i'}). Le case in rosso sono quelle da sistemare. <b>Non toccare i pezzi</b> mentre il braccio lavora.</p>
+    <div class="board-wrap" style="max-width:300px;margin:0 auto 14px" data-x="mini"></div>
+    <div class="btn-row"><button class="btn" data-x="close">Annulla</button><button class="btn primary" data-x="start">Inizia</button></div>`,
+  (el) => { el.querySelector('[data-x=close]').onclick = () => closeSheet(); el.querySelector('[data-x=start]').onclick = () => arrangeRun(target); });
+  new Board(b.querySelector('[data-x=mini]')).set({ fen: current + ' w - - 0 1', coords: true, bad: diffSquares(current, target) });
+}
+
+async function arrangeRun(target) {
+  arrangeState.running = true;
+  arrangeState.cancel = false;
+  keepAwake(true);
+  const ui = arrangeProgressSheet('Riordino in corso', 'Preparazione…', { cancel: true });
+  const q = (k) => ui.el.querySelector(`[data-x=${k}]`);
+  q('barw').style.display = '';
+  let done = false, rounds = 0, totalDone = 0;
+  try {
+    let current = await arrangeScan();
+    while (!done && rounds < 4 && !arrangeState.cancel) {
+      rounds++;
+      const plan = planArrangement(current, target);
+      if (!plan.ok) { closeSheet(); arrangeScanAndPlan(); return; }
+      if (!plan.moves.length) { done = true; break; }
+      const sim = current;
+      let pos = sim;
+      for (let i = 0; i < plan.moves.length; i++) {
+        if (arrangeState.cancel) break;
+        const m = plan.moves[i];
+        q('txt').textContent = `${rounds > 1 ? 'Correzione · ' : ''}Sposto ${pieceWithArticle(m.piece)} da ${m.from} a ${m.to} (${i + 1}/${plan.moves.length})`;
+        q('bar').style.width = `${Math.round(((i) / plan.moves.length) * 100)}%`;
+        ui.mini.set({ fen: pos + ' w - - 0 1', coords: true, lastMove: { from: m.from, to: m.to }, bad: diffSquares(pos, target) });
+        await S.robot.forceMove(m.from, m.to, m.piece);
+        const st = await S.robot.waitIdle(60000);
+        if (!st) throw new Error('Il braccio non ha finito lo spostamento entro un minuto.');
+        pos = applyMovePlacement(pos, m); // expected position, for the preview
+        totalDone++;
+      }
+      q('bar').style.width = '100%';
+      if (arrangeState.cancel) break;
+      q('txt').textContent = 'Controllo finale…';
+      current = await arrangeScan();
+      ui.mini.set({ fen: current + ' w - - 0 1', coords: true, bad: diffSquares(current, target) });
+      done = current === target;
+      if (!done) log('arrange', 'after round', rounds, 'diff', diffSquares(current, target).join(','));
+    }
+    closeSheet();
+    if (done) {
+      toast(`Scacchiera pronta ✓ (${totalDone} spostamenti)`, 4000);
+      S.robot.display('PRONTO').catch(() => {});
+    } else if (arrangeState.cancel) {
+      toast('Riordino interrotto.');
+    } else {
+      const diff = diffSquares(current, target);
+      openSheet(`<h2>Quasi fatto</h2><p>Dopo vari tentativi restano da sistemare: <b>${esc(diff.join(', '))}</b>. Sistemale a mano oppure riprova.</p>
+        <div class="btn-row"><button class="btn" data-x="close">Chiudi</button><button class="btn primary" data-x="again">Riprova</button></div>`,
+      (el) => { el.querySelector('[data-x=close]').onclick = () => closeSheet(); el.querySelector('[data-x=again]').onclick = () => { closeSheet(); arrangeRun(target); }; });
+    }
+  } catch (e) {
+    closeSheet();
+    toast('Riordino interrotto: ' + e.message, 5000);
+    log('arrange', 'error', e.message);
+  } finally {
+    arrangeState.running = false;
+    keepAwake(false);
+  }
+}
+
+function applyMovePlacement(placement, m) {
+  const rows = placement.split('/').map((r) => r.replace(/\d/g, (d) => '.'.repeat(+d)).split(''));
+  const at = (sq) => [8 - +sq[1], 'abcdefgh'.indexOf(sq[0])];
+  const [fr, ff] = at(m.from), [tr, tf] = at(m.to);
+  rows[tr][tf] = rows[fr][ff];
+  rows[fr][ff] = '.';
+  return rows.map((r) => r.join('').replace(/\.+/g, (x) => x.length)).join('/');
+}
 
 // ------------------------------------------------------------------ settings
 SCREENS.settings = () => {
