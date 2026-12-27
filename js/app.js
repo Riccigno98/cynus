@@ -10,7 +10,7 @@ import * as store from './store.js';
 import { I } from './icons.js';
 import { esc, fmtClock, logLines, onLog, sleep, log } from './util.js';
 
-const APP_VERSION = '1.0.1';
+const APP_VERSION = '1.0.2';
 const BLUEFY_URL = 'https://apps.apple.com/app/id1492822055';
 
 // ------------------------------------------------------------------ state
@@ -137,7 +137,8 @@ function showConnectHelp(err) {
       <li>Tieni il telefono vicino al robot (meno di 2 metri).</li>
     </ol>
     <div class="btn-row mt"><button class="btn primary" data-x="retry">${I.bt} Riprova</button><button class="btn" data-x="all">Mostra tutti</button></div>
-    <p class="tiny dim mt">“Mostra tutti” elenca ogni dispositivo Bluetooth vicino: scegli quello che inizia con CYNUS o CMR.</p>`,
+    <p class="tiny dim mt">“Mostra tutti” elenca ogni dispositivo Bluetooth vicino: scegli quello che inizia con CYNUS o CMR.</p>
+    <p class="tiny dim">Se l’elenco non si apre: Impostazioni iPhone → Privacy e sicurezza → Bluetooth → attiva Bluefy.</p>`,
   (el) => {
     el.querySelector('[data-x=retry]').onclick = () => { closeSheet(); connectRobot(); };
     el.querySelector('[data-x=all]').onclick = () => { closeSheet(); connectRobot({ all: true }); };

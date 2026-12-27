@@ -6,8 +6,12 @@
 
 import { Emitter, sleep, log } from './util.js';
 
-const SERVICE = 0xfff0;
-const CHAR = 0xfff1;
+// Full 128-bit UUID strings: Bluefy (iOS) refuses requests that use short numeric UUIDs.
+const SERVICE = '0000fff0-0000-1000-8000-00805f9b34fb';
+const CHAR = '0000fff1-0000-1000-8000-00805f9b34fb';
+// Bluefy often returns an empty list when filtering by name/service, so on iOS
+// we list all nearby devices and verify the Cynus service after connecting.
+export const IS_IOS = typeof navigator !== 'undefined' && (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
 const NAME_PREFIX = 'CYNUS-';
 const CHUNK = 20; // safe ATT payload for the default MTU (23 - 3)
 
@@ -32,18 +36,25 @@ export class CynusBLE extends Emitter {
 
   // all=false: only devices that look like a Cynus (name "CYNUS-…", "CMR…" or
   // advertising service 0xFFF0). all=true: every nearby BLE device (fallback).
-  async requestAndConnect({ all = false } = {}) {
+  async requestAndConnect({ all = IS_IOS } = {}) {
     if (!CynusBLE.isSupported()) {
       const e = new Error('WEB_BLUETOOTH_UNSUPPORTED');
       throw e;
     }
-    const opts = all
-      ? { acceptAllDevices: true, optionalServices: [SERVICE] }
-      : {
-          filters: [{ namePrefix: NAME_PREFIX }, { namePrefix: 'CYNUS' }, { namePrefix: 'Cynus' }, { namePrefix: 'CMR' }, { services: [SERVICE] }],
-          optionalServices: [SERVICE],
-        };
-    const device = await navigator.bluetooth.requestDevice(opts);
+    const allOpts = { acceptAllDevices: true, optionalServices: [SERVICE] };
+    const filtered = {
+      filters: [{ namePrefix: NAME_PREFIX }, { namePrefix: 'CYNUS' }, { namePrefix: 'Cynus' }, { namePrefix: 'CMR' }, { services: [SERVICE] }],
+      optionalServices: [SERVICE],
+    };
+    let device;
+    try {
+      device = await navigator.bluetooth.requestDevice(all ? allOpts : filtered);
+    } catch (e) {
+      // A refused filtered request (not a user cancel) → retry listing everything
+      if (all || e.name === 'NotFoundError') throw e;
+      log('ble', 'filtered request failed, retrying with all devices', e.name, e.message);
+      device = await navigator.bluetooth.requestDevice(allOpts);
+    }
     this.device = device;
     device.removeEventListener('gattserverdisconnected', this.onGattDisconnected);
     device.addEventListener('gattserverdisconnected', this.onGattDisconnected);
