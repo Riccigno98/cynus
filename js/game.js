@@ -5,6 +5,8 @@ import { humanMove } from './human.js';
 import { PupilPlayer } from './pupil.js';
 import { openingName } from './book.js';
 import { Emitter, sleep, log, uid } from './util.js';
+import { applyPatches } from './vision.js';
+import { expand, compress as compressArr } from './chessutil.js';
 
 const START_PLACEMENT = placementOf(START_FEN);
 const PIECE_IT = { p: 'pedone', n: 'cavallo', b: 'alfiere', r: 'torre', q: 'donna', k: 're' };
@@ -37,6 +39,7 @@ export class GameSession extends Emitter {
     this.drawOffer = null; // 'opponent' when the opponent offers
     this.lastMove = null;
     this.evalTrail = [];
+    this.patches = {}; // user-confirmed camera misreads: { sq: { real, readAs } }
     this.unsub = [];
     this.aborter = new AbortController();
     if (this.mode === 'pupil') this.pupil = new PupilPlayer(this.opponent.pupilState, this.engine);
@@ -77,19 +80,68 @@ export class GameSession extends Emitter {
   async checkBoard(expected) {
     this._set('checking', 'Il robot controlla la scacchiera…');
     let r;
-    try { r = await this.robot.scan(); } catch { this._set('boardError', 'Il robot non ha risposto alla scansione.'); this.mismatch = { expected, diff: [], scanFailed: true }; this.emit('update'); return false; }
-    const p = r.placement;
-    if (p === expected) this.orientation = 'normal';
-    else if (rotate180(p) === expected) this.orientation = 'rotated';
-    else {
-      const d1 = diffSquares(p, expected), d2 = diffSquares(rotate180(p), expected);
-      this.mismatch = { expected, diff: d1.length <= d2.length ? d1 : d2, setup: true };
-      this._set('boardError', 'Sistema i pezzi come sullo schermo, poi tocca “Ricontrolla”.');
-      return false;
+    try { r = await this.robot.scanConsensus({ min: 2, max: 3 }); } catch { this.mismatch = { expected, diff: [], scanFailed: true }; this._set('boardError', 'Il robot non ha risposto alla scansione.'); return false; }
+    const orients = this.orientation ? [this.orientation] : ['normal', 'rotated'];
+    let best = null;
+    for (const o of orients) {
+      const obs = o === 'rotated' ? rotate180(r.placement) : r.placement;
+      const fixed = applyPatches(obs, this.patches, expected);
+      const diff = diffSquares(fixed, expected);
+      if (!best || diff.length < best.diff.length) best = { o, obs, diff };
     }
-    log('game', 'robot orientation', this.orientation);
+    if (!best.diff.length) {
+      this.orientation = best.o;
+      log('game', 'robot orientation', this.orientation);
+      this.mismatch = null;
+      return true;
+    }
+    this.mismatch = { expected, diff: best.diff, setup: true, observed: best.obs, orient: best.o, uncertain: r.uncertain };
+    this._set('boardError', 'Sistema i pezzi come sullo schermo, poi tocca “Ricontrolla”.');
+    return false;
+  }
+
+  // The user confirms the physical board is right and the camera is misreading
+  // a few squares: remember the misreads and go on.
+  acceptBoardAsIs() {
+    const mm = this.mismatch;
+    if (!mm || !mm.observed || !mm.expected || mm.diff.length > 4) return false;
+    const o = expand(mm.observed), e = expand(mm.expected);
+    for (const sq of mm.diff) {
+      const i = (8 - +sq[1]) * 8 + 'abcdefgh'.indexOf(sq[0]);
+      this.patches[sq] = { real: e[i], readAs: o[i] };
+    }
+    log('game', 'vision patches', JSON.stringify(this.patches));
+    this.orientation = mm.orient || this.orientation || 'normal';
     this.mismatch = null;
+    const resume = this._resumeAfterFix;
+    if (resume) { this._resumeAfterFix = null; resume(); }
+    else if (this.history.length === 0 && !this.startedAt) this._beginPlay();
+    else this._afterMove();
     return true;
+  }
+
+  // drop corrections for squares whose content changed
+  _cleanPatches() {
+    const cur = expand(placementOf(this.game.fen()));
+    for (const [sq, p] of Object.entries(this.patches)) {
+      const i = (8 - +sq[1]) * 8 + 'abcdefgh'.indexOf(sq[0]);
+      if (cur[i] !== p.real) delete this.patches[sq];
+    }
+  }
+
+  // Move detection that honours the user-confirmed camera corrections.
+  _detect(observed) {
+    const before = placementOf(this.game.fen());
+    if (applyPatches(observed, this.patches, before) === before) return { status: 'nochange' };
+    if (Object.keys(this.patches).length) {
+      for (const m of this.game.moves({ verbose: true })) {
+        this.game.move(m);
+        const pm = placementOf(this.game.fen());
+        this.game.undo();
+        if (applyPatches(observed, this.patches, pm) === pm) return { status: 'ok', move: m };
+      }
+    }
+    return detectMove(this.game, applyPatches(observed, this.patches, before));
   }
 
   async recheckBoard() {
@@ -157,6 +209,7 @@ export class GameSession extends Emitter {
   _applyMove(m, by) {
     const mv = this.game.move(m);
     this.lastMove = mv;
+    this._cleanPatches();
     const name = openingName(this.history.map(uciOf));
     if (name) this.opening = name;
     this.emit('move', { move: mv, by });
@@ -164,8 +217,8 @@ export class GameSession extends Emitter {
   }
 
   // -------------------------------------------------------------- user input
-  onRobotClock(placement) {
-    if (this.result) return;
+  async onRobotClock(placement) {
+    if (this.result || this._detecting) return;
     if (this.status === 'boardError' && this.mismatch?.setup) { this.recheckBoard(); return; }
     if (!this.userToMove || !['userTurn', 'mismatch'].includes(this.status)) {
       if (['robotMoving', 'thinking', 'opponentTurn'].includes(this.status)) {
@@ -174,23 +227,59 @@ export class GameSession extends Emitter {
       }
       return;
     }
-    const tryOrient = this.orientation ? [this.orientation] : ['normal', 'rotated'];
+    this._detecting = true;
+    try {
+      let best = this._detectAll([placement]);
+      if (best.status === 'mismatch') {
+        // The camera may have misread: look again twice and vote before bothering the user.
+        this.message = 'Controllo meglio la scacchiera…';
+        this.emit('update');
+        const more = await this.robot.scanConsensus({ min: 2, max: 2 }).catch(() => null);
+        if (more) best = this._detectAll([placement, ...more.scans], true);
+      }
+      if (best.status === 'ok') { this.mismatch = null; this.userMove(best.move); return; }
+      this.robot.audio('error').catch(() => {});
+      if (best.status === 'nochange') {
+        this.emit('toast', 'Non vedo nessuna mossa: muovi un pezzo e premi di nuovo l’orologio.');
+        if (this.status === 'mismatch') this._set('userTurn', 'Tocca a te.');
+        return;
+      }
+      this.mismatch = { diff: best.diff, suggestions: best.suggestions.map((s) => s.move), observed: best.observed };
+      this.robot.display('ERRORE').catch(() => {});
+      this._set('mismatch', 'Il robot non riconosce la posizione.');
+    } finally {
+      this._detecting = false;
+    }
+  }
+
+  // Try each scan alone and, if several, their consensus. Returns the first success.
+  _detectAll(scans, withConsensus = false) {
+    const cands = [...scans];
+    if (withConsensus && scans.length > 1) {
+      // majority per square (a piece seen in any scan wins over "empty")
+      const arrs = scans.map(expand);
+      const out = [];
+      for (let i = 0; i < 64; i++) {
+        const v = {};
+        for (const a of arrs) if (a[i] !== '.') v[a[i]] = (v[a[i]] || 0) + 1;
+        const top = Object.entries(v).sort((a, b) => b[1] - a[1])[0];
+        out.push(top ? top[0] : '.');
+      }
+      cands.push(out.join(''));
+    }
     let best = null;
-    for (const o of tryOrient) {
-      const p = o === 'rotated' ? rotate180(placement) : placement;
-      const r = detectMove(this.game, p);
-      if (r.status === 'ok') { this.orientation = o; best = r; break; }
-      if (!best || r.status === 'nochange' || (r.status === 'mismatch' && best.status === 'mismatch' && r.diff.length < best.diff.length)) best = r;
+    for (const raw of cands) {
+      const placement = raw.includes('/') ? raw : compressArr(raw.split(''));
+      const orients = this.orientation ? [this.orientation] : ['normal', 'rotated'];
+      for (const o of orients) {
+        const p = o === 'rotated' ? rotate180(placement) : placement;
+        const r = this._detect(p);
+        if (r.status === 'ok') { this.orientation = o; return r; }
+        r.observed = p;
+        if (!best || (r.status === 'nochange' && best.status !== 'nochange') || (r.status === 'mismatch' && best.status === 'mismatch' && r.diff.length < best.diff.length)) best = r;
+      }
     }
-    if (best.status === 'ok') { this.mismatch = null; this.userMove(best.move); return; }
-    this.robot.audio('error').catch(() => {});
-    if (best.status === 'nochange') {
-      this.emit('toast', 'Non vedo nessuna mossa: muovi un pezzo e premi di nuovo l’orologio.');
-      return;
-    }
-    this.mismatch = { diff: best.diff, suggestions: best.suggestions.map((s) => s.move) };
-    this.robot.display('ERRORE').catch(() => {});
-    this._set('mismatch', 'Il robot non riconosce la posizione.');
+    return best;
   }
 
   // Called by robot detection, by on-screen taps, or by choosing a suggestion.
@@ -283,10 +372,10 @@ export class GameSession extends Emitter {
       if (this.verifyRobotMoves) {
         const r = await this.robot.scan().catch(() => null);
         if (r) {
-          const p = this.orientation === 'rotated' ? rotate180(r.placement) : r.placement;
           const expected = placementOf(this.game.fen());
+          const p = applyPatches(this.orientation === 'rotated' ? rotate180(r.placement) : r.placement, this.patches, expected);
           if (p !== expected) {
-            this.mismatch = { diff: diffSquares(p, expected), robotFailed: true, expected };
+            this.mismatch = { diff: diffSquares(p, expected), robotFailed: true, expected, observed: p, orient: this.orientation };
             this._set('boardError', `Il robot non ha completato ${san}. Sistema i pezzi come sullo schermo e tocca “Ricontrolla”.`);
             await new Promise((res) => { this._resumeAfterFix = res; });
           }
@@ -409,7 +498,23 @@ export class GameSession extends Emitter {
   }
 
   // mismatch dialog actions
-  chooseSuggestion(m) { if (this.mismatch) this.userMove(m); }
+  // The user tells us which move they played: squares where the camera disagrees
+  // with the resulting position are remembered as misreads.
+  chooseSuggestion(m) {
+    const mm = this.mismatch;
+    if (!mm) return;
+    if (mm.observed) {
+      const g = new Chess(this.game.fen());
+      g.move({ from: m.from, to: m.to, promotion: m.promotion });
+      const after = placementOf(g.fen());
+      const o = expand(mm.observed), e = expand(after);
+      for (const sq of diffSquares(mm.observed, after)) {
+        const i = (8 - +sq[1]) * 8 + 'abcdefgh'.indexOf(sq[0]);
+        if (e[i] !== '.' || o[i] !== '.') this.patches[sq] = { real: e[i], readAs: o[i] };
+      }
+    }
+    this.userMove(m);
+  }
   rescan() {
     if (!this.useRobot) return;
     if (this.mismatch?.setup || this.mismatch?.robotFailed || this.mismatch?.scanFailed) {

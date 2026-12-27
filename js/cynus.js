@@ -2,6 +2,7 @@
 import { Emitter, sleep, log } from './util.js';
 import { isValidPlacement } from './chessutil.js';
 import { CynusBLE } from './ble.js';
+import { consensus } from './vision.js';
 
 const STATUSES = ['starting', 'scanning', 'thinking', 'waiting', 'moving', 'idling', 'sleeping', 'upgrading'];
 
@@ -142,16 +143,35 @@ export class CynusRobot extends Emitter {
     await this.send(`move ${from}${to} ${piece}`);
   }
 
-  // Poll status until the arm has finished (returns final status or null on timeout).
-  async waitIdle(timeout = 90000) {
+  // Poll status until the arm has finished a command.
+  // Safe against the race "command sent but arm not started yet": we only accept
+  // an idle status after having seen the arm busy, or after `startGrace` ms.
+  async waitIdle(timeout = 90000, { startGrace = 3000 } = {}) {
     const t0 = Date.now();
-    await sleep(1200);
+    let sawBusy = false;
+    await sleep(350);
     while (Date.now() - t0 < timeout) {
-      const r = await this.request('get robot status', 'status', 3000).catch(() => null);
-      if (r && ['waiting', 'idling', 'sleeping'].includes(r.status)) return r.status;
-      await sleep(1000);
+      const r = await this.request('get robot status', 'status', 2500).catch(() => null);
+      if (r) {
+        if (['moving', 'scanning', 'thinking', 'starting', 'upgrading'].includes(r.status)) sawBusy = true;
+        else if (['waiting', 'idling', 'sleeping'].includes(r.status) && (sawBusy || Date.now() - t0 > startGrace)) return r.status;
+      }
+      if (!this.connected) return null;
+      await sleep(400);
     }
     return null;
+  }
+
+  // Several scans combined: a piece seen in any scan counts (never a false "empty").
+  // Stops early when two consecutive scans agree.
+  async scanConsensus({ min = 2, max = 3 } = {}) {
+    const scans = [];
+    for (let i = 0; i < max; i++) {
+      const r = await this.scan();
+      scans.push(r.placement);
+      if (scans.length >= min && scans[scans.length - 1] === scans[scans.length - 2]) break;
+    }
+    return { ...consensus(scans), scans };
   }
 
   display(text) {

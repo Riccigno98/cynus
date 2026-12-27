@@ -7,6 +7,8 @@
   const R = {
     game: null, flipped: false, engineOff: false, status: 'idling', log: [], connected: false,
     rotateWhenFlipped: true, failNextMove: false,
+    // sensor faults: { b8: '' } = square never seen, { b8: 'p' } = piece always read as a black pawn
+    misread: {}, misreadProb: 1,
   };
   let notifyCb = null;
   // fragment into 20-byte notifications like a small-MTU link, strictly in order
@@ -21,8 +23,26 @@
       }
     });
   };
+  const applyMisread = (p) => {
+    const keys = Object.keys(R.misread);
+    if (!keys.length) return p;
+    const a = [];
+    for (const ch of p.replace(/\//g, '')) { if (/\d/.test(ch)) for (let i = 0; i < +ch; i++) a.push(null); else a.push(ch); }
+    for (const sq of keys) {
+      const i = (8 - +sq[1]) * 8 + (sq.charCodeAt(0) - 97);
+      if (a[i] && Math.random() < R.misreadProb) a[i] = R.misread[sq] || null;
+    }
+    let out = '';
+    for (let r = 0; r < 8; r++) {
+      let e = 0;
+      for (let f = 0; f < 8; f++) { const x = a[r * 8 + f]; if (!x) e++; else { if (e) out += e; e = 0; out += x; } }
+      if (e) out += e;
+      if (r < 7) out += '/';
+    }
+    return out;
+  };
   const placement = () => {
-    const p = R.game.fen().split(' ')[0];
+    const p = applyMisread(R.game.fen().split(' ')[0]);
     if (R.flipped && R.rotateWhenFlipped) {
       const rows = p.split('/').reverse().map((r) => r.split('').reverse().join(''));
       return rows.join('/');
@@ -51,7 +71,7 @@
         const pc = g.get(m[1]);
         if (pc) { g.remove(m[1]); g.put(pc, m[2]); }
         R.status = 'waiting';
-      }, 150);
+      }, 600);
     }
     else if ((m = cmd.match(/^move ([a-h][1-8])([a-h][1-8])([qrbn])?$/))) {
       R.status = 'moving';

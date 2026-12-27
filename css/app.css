@@ -240,3 +240,15 @@ input[type=range] { width: 100%; accent-color: var(--green); }
 /* icon sizing inside controls */
 .btn svg, .back svg, .chip svg { width: 18px; height: 18px; flex: none; }
 .chev svg { width: 18px; height: 18px; display: block; }
+
+/* players & level */
+.profile-chip { border-radius: 12px; padding: 0; }
+.profile-chip .avatar { box-shadow: 0 0 0 2px var(--bg), 0 0 0 3.5px var(--green); }
+.level-pick { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+.level-pick .list-item { width: 100%; padding: 12px 14px; border: 1px solid var(--line2); border-radius: 14px; background: var(--bg2); }
+.level-pick .list-item.on { border-color: var(--green); background: rgba(95,220,138,.08); }
+.radio { width: 20px; height: 20px; border-radius: 50%; border: 2px solid var(--line2); flex: none; }
+.on > .radio { border-color: var(--green); box-shadow: inset 0 0 0 4px var(--bg2); background: var(--green); }
+button.plain { background: none; border: 0; padding: 0; color: inherit; font: inherit; }
+.grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.card.stat { text-align: center; padding: 14px 8px; margin: 0; }

@@ -6,6 +6,18 @@ Web app (PWA) per iPhone che si collega al robot **Manya Cynus** via Bluetooth e
 - **L'allievo** — un'IA che parte da principiante e impara partita dopo partita: analizza i propri errori, ricorda le posizioni e le aperture viste, tiene un diario.
 - **Lichess** — partite con persone reali, bot Maia (umani) o Stockfish di Lichess, tramite la Board API ufficiale. Tu muovi sulla scacchiera, il robot muove per l'avversario.
 
+## Giocatori e livello
+
+- Più giocatori sullo stesso telefono (tocca l'iniziale in alto a destra nella home): ognuno ha livello, partite, allievo e account Lichess suoi.
+- Il livello si aggiorna dopo ogni partita offline con almeno 5 mosse per parte (sistema Glicko: si muove molto all'inizio, poi si stabilizza). Dopo la partita viene calcolata anche la precisione delle mosse.
+- Con "Adatta al mio livello" gli avversari mantengono il loro stile ma giocano alla tua forza.
+
+## Riconoscimento dei pezzi
+
+- Ogni lettura della scacchiera è fatta 2–3 volte e confrontata; una casa vista occupata anche una sola volta non viene mai considerata vuota.
+- Se la telecamera continua a leggere male una casa (es. cavallo in b8), l'app lo propone ("b8 è un cavallo nero?") o si tocca la casa per correggere; la correzione vale finché quel pezzo non si sposta.
+- Le due donne di riserva per la promozione stanno sui cerchi Q e B fuori dalla scacchiera e non vengono mai contate.
+
 ## Requisiti
 
 - Robot Cynus con firmware **1.4.2 o successivo** (protocollo BLE v3.9).

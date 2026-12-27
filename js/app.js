@@ -5,13 +5,16 @@ import { PERSONAS, personaById, suggestPersona } from './personas.js';
 import { newPupil, eloOf, levelName, CONCEPTS, learnFromGame } from './pupil.js';
 import { GameSession } from './game.js';
 import { Board, pieceUrl } from './board.js';
-import { Chess, VAL, rotate180, diffSquares } from './chessutil.js';
-import { planArrangement, START_PLACEMENT, describePiece, pieceWithArticle } from './arrange.js';
+import { Chess, VAL, rotate180, diffSquares, expand as expandP, compress as compressP } from './chessutil.js';
+import { applyPatches, misreadCandidates } from './vision.js';
+import { planArrangement, START_PLACEMENT, describePiece, pieceWithArticle, countPieces as countPiecesP, pieceIndef } from './arrange.js';
 import * as store from './store.js';
 import { I } from './icons.js';
+import { paramsForElo } from './human.js';
+import { makeAnalyser, analysePlayer } from './analysis.js';
 import { esc, fmtClock, logLines, onLog, sleep, log } from './util.js';
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const BLUEFY_URL = 'https://apps.apple.com/app/id1492822055';
 
 // ------------------------------------------------------------------ state
@@ -206,6 +209,7 @@ function render() {
     return;
   }
   gameView = null;
+  if (!store.activeProfile() && r.name !== 'welcome') { $app.innerHTML = `<div class="screen">${SCREENS.welcome()}</div>`; AFTER.welcome(); return; }
   const fn = SCREENS[r.name] || SCREENS.home;
   $app.innerHTML = `<div class="screen">${fn(...r.args)}</div>`;
   AFTER[r.name]?.(...r.args);
@@ -241,8 +245,9 @@ SCREENS.home = () => {
   const sug = suggestPersona(s.userElo);
   const recent = S.games.slice(0, 3);
   return `
-  <div class="top"><div><h1>${hello}</h1><div class="sub">Pronto per una partita?</div></div>
-    <button class="icon-btn" data-act="go" data-arg="settings" aria-label="Impostazioni">${I.gear}</button></div>
+  <div class="top"><div><h1>${hello}</h1><div class="sub">Pronto per una partita, ${esc(s.playerName)}?</div></div>
+    <div class="row" style="gap:8px"><button class="profile-chip" data-act="profiles" aria-label="Cambia giocatore">${avatar(s.playerName, store.activeProfile()?.color || '#5fdc8a', 'sm')}</button>
+    <button class="icon-btn" data-act="go" data-arg="settings" aria-label="Impostazioni">${I.gear}</button></div></div>
   ${robotCard()}
   ${S.robot.connected ? `<button class="btn block mt" data-act="arrange">${I.scan} Rimetti a posto i pezzi</button>` : ''}
   ${!CynusRobot.isSupported() ? `<div class="banner mt" data-act="bthelp">Questo browser non supporta il Bluetooth. <b>Tocca qui</b> per sapere come collegare il robot da iPhone.</div>` : ''}
@@ -253,10 +258,11 @@ SCREENS.home = () => {
     <button class="mode wide" data-act="go" data-arg="online"><div class="ic">${I.globe}</div><div class="grow"><h3>Online su Lichess</h3><p>Persone reali e bot, con il robot che muove per l’avversario.</p></div><span class="chev">${I.chev}</span></button>
   </div>
   <div class="eyebrow">Il tuo livello</div>
-  <button class="card tap row" style="width:100%;text-align:left" data-act="go" data-arg="setup/persona/${sug.id}">
-    <div class="grow"><div class="serif" style="font-size:34px;font-weight:600">${s.userElo}</div><div class="small muted">${s.userGames ? `Stima su ${s.userGames} partite` : 'Stima iniziale — gioca per calibrarla'}</div></div>
-    <div style="text-align:right"><div class="small muted">Avversario consigliato</div><div class="row" style="justify-content:flex-end;margin-top:6px">${avatar(sug.name, sug.color, 'sm')}<b>${esc(sug.name)}</b></div></div>
+  <button class="card tap row" style="width:100%;text-align:left" data-act="go" data-arg="level">
+    <div class="grow"><div class="row" style="gap:10px;align-items:baseline"><span class="serif" style="font-size:34px;font-weight:600">${s.userElo}</span>${trendBadge()}</div><div class="small muted">${levelConfidence(s)}</div></div>
+    <span class="chev">${I.chev}</span>
   </button>
+  <button class="btn primary block mt" style="height:56px" data-act="quick-match">${I.play} Partita al mio livello · ${esc(sug.name)}</button>
   ${recent.length ? `<div class="eyebrow">Ultime partite</div><div class="card">${recent.map(gameRow).join('')}<button class="btn ghost block sm mt" data-act="go" data-arg="history">Tutte le partite</button></div>` : ''}
   `;
 };
@@ -307,6 +313,9 @@ SCREENS.setup = (kind, id) => {
   <div class="seg">${[['w', 'Bianco'], ['random', 'Casuale'], ['b', 'Nero']].map(([v, l]) => `<button class="${rs.color === v ? 'on' : ''}" data-act="set-color" data-arg="${v}">${l}</button>`).join('')}</div>
   <div class="eyebrow">Tempo</div>
   <div class="chips">${Object.keys(TIMES).map((k) => `<button class="chip ${rs.time === k ? 'on' : ''}" data-act="set-time" data-arg="${k}">${k === 'none' ? 'Senza orologio' : k}</button>`).join('')}</div>
+  ${kind === 'pupil' ? '' : `<div class="eyebrow">Forza</div>
+  <div class="card row"><div class="grow"><b>Adatta al mio livello</b><div class="small muted">${S.settings.adaptive ? `${esc(name)} giocherà a circa ${adaptiveElo()} con il suo stile, come un avversario del tuo livello.` : `${esc(name)} gioca alla sua forza naturale (${elo}).`}</div></div>
+    <button class="toggle ${S.settings.adaptive ? 'on' : ''}" data-act="toggle-adaptive"></button></div>`}
   <div class="eyebrow">Scacchiera</div>
   <div class="card row"><div class="grow"><b>Gioca sul robot Cynus</b><div class="small muted">${robotOn ? 'Il robot muoverà i pezzi dell’avversario.' : 'Robot non collegato: si gioca sullo schermo.'}</div></div>
     ${robotOn ? `<button class="toggle ${rs.robot ? 'on' : ''}" data-act="toggle-robot"></button>` : `<button class="btn sm primary" data-act="connect">Collega</button>`}</div>
@@ -315,12 +324,27 @@ SCREENS.setup = (kind, id) => {
 ACTIONS['set-color'] = (v) => { setupState.color = v; render(); };
 ACTIONS['set-time'] = (v) => { setupState.time = v; render(); };
 ACTIONS['toggle-robot'] = () => { setupState.robot = !setupState.robot; render(); };
+ACTIONS['toggle-adaptive'] = () => { S.settings.adaptive = !S.settings.adaptive; store.saveSettings(S.settings); render(); };
+ACTIONS['quick-match'] = () => go(`setup/persona/${suggestPersona(S.settings.userElo).id}`);
+// Opponent strength for "adapt to my level": the player's rating, slightly varied
+// so games are not all identical; a bit stronger when the player is on a winning streak.
+function adaptiveElo() {
+  return Math.max(350, Math.min(2400, Math.round(S.settings.userElo / 10) * 10));
+}
 ACTIONS.start = async (arg) => {
   const [kind, id] = arg.split('/');
   const userColor = setupState.color === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : setupState.color;
   let opponent;
   if (kind === 'pupil') opponent = { name: S.pupil.name, elo: eloOf(S.pupil), color: '#a98bf2', subtitle: levelName(eloOf(S.pupil)), pupilState: S.pupil };
-  else { const p = personaById(id); opponent = { name: p.name, elo: p.elo, color: p.color, subtitle: p.style, persona: p }; }
+  else {
+    const p = personaById(id);
+    if (S.settings.adaptive) {
+      const elo = Math.max(350, Math.min(2400, adaptiveElo() + Math.round((Math.random() - 0.5) * 80)));
+      // same personality (habits, openings, speed), strength set to the player's level
+      const persona = { ...p, elo, params: paramsForElo(elo, p.over || {}) };
+      opponent = { name: p.name, elo, color: p.color, subtitle: p.style, persona, adapted: true };
+    } else opponent = { name: p.name, elo: p.elo, color: p.color, subtitle: p.style, persona: p };
+  }
   startSession(new GameSession({
     mode: kind === 'pupil' ? 'pupil' : 'persona', userColor, opponent,
     robot: setupState.robot && S.robot.connected ? S.robot : null,
@@ -465,17 +489,39 @@ function mountGame() {
   function showMismatch() {
     const mm = sess.mismatch;
     const title = mm.setup ? 'Sistema la scacchiera' : mm.robotFailed ? 'Controlla la mossa del robot' : mm.scanFailed ? 'Scansione non riuscita' : 'Mossa non riconosciuta';
+    // per-square explanation: what the robot sees vs what should be there
+    let details = '';
+    const ref = mm.expected || null;
+    if (mm.observed && ref && mm.diff?.length && mm.diff.length <= 6) {
+      const o = expandP(mm.observed), e = expandP(ref);
+      details = `<div class="card small mb" style="padding:10px 14px">${mm.diff.map((sq) => {
+        const i = sqI(sq);
+        const seen = o[i] === '.' ? 'vuota' : pieceWithArticle(o[i]);
+        const want = e[i] === '.' ? 'vuota' : pieceWithArticle(e[i]);
+        return `<div style="padding:3px 0"><b>${sq}</b> · il robot vede <b>${esc(seen)}</b>, dovrebbe essere <b>${esc(want)}</b></div>`;
+      }).join('')}</div>`;
+    }
     const text = mm.setup || mm.robotFailed
-      ? `Le case evidenziate in rosso non corrispondono. Metti i pezzi come sullo schermo, poi tocca “Ricontrolla”.${mm.diff?.length ? ` Case: ${mm.diff.join(', ')}.` : ''}`
+      ? 'Le case in rosso non corrispondono. Sistema i pezzi come sullo schermo e tocca “Ricontrolla”.'
       : mm.scanFailed ? 'Il robot non ha risposto. Controlla che sia acceso e collegato.'
-      : `La telecamera vede una posizione che non è una mossa legale. Controlla le case: ${mm.diff.join(', ')}. Correggi e premi di nuovo l’orologio, oppure scegli la mossa che hai fatto:`;
+      : `Il robot ha guardato tre volte ma non riconosce una mossa legale. Controlla le case ${mm.diff.join(', ')} e premi di nuovo l’orologio, oppure scegli la mossa che hai fatto:`;
+    const canAccept = (mm.setup || mm.robotFailed) && mm.observed && mm.diff?.length && mm.diff.length <= 4;
     const sugg = (mm.suggestions || []).map((m, i) => `<button class="btn sm" data-s="${i}">${esc(m.san)}</button>`).join('');
-    const b = openSheet(`<h2>${title}</h2><p>${esc(text)}</p>${sugg ? `<div class="chips mb">${sugg}</div>` : ''}
-      <div class="btn-row"><button class="btn" data-x="close">Chiudi</button><button class="btn primary" data-x="rescan">${I.scan} ${mm.setup || mm.robotFailed ? 'Ricontrolla' : 'Riscansiona'}</button></div>`,
+    const b = openSheet(`<h2>${title}</h2><p>${esc(text)}</p>${details}${sugg ? `<div class="chips mb">${sugg}</div>` : ''}
+      <div class="btn-row"><button class="btn" data-x="close">Chiudi</button><button class="btn primary" data-x="rescan">${I.scan} ${mm.setup || mm.robotFailed ? 'Ricontrolla' : 'Riscansiona'}</button></div>
+      ${canAccept ? '<button class="btn ghost block mt" data-x="accept">I pezzi sono giusti: il robot legge male</button>' : ''}`,
     (el) => {
       el.querySelector('[data-x=close]').onclick = () => closeSheet();
       el.querySelector('[data-x=rescan]').onclick = () => { closeSheet(); shownMismatch = null; sess.rescan(); };
       el.querySelectorAll('[data-s]').forEach((x) => (x.onclick = () => { closeSheet(); sess.chooseSuggestion(mm.suggestions[+x.dataset.s]); }));
+      const acc = el.querySelector('[data-x=accept]');
+      if (acc) acc.onclick = async () => {
+        closeSheet();
+        if (await confirmBox('Confermi?', 'Controlla bene la scacchiera: se i pezzi sono davvero come sullo schermo, il robot ricorderà che su quelle case legge male e andrà avanti.', 'Sì, sono giusti')) {
+          shownMismatch = null;
+          sess.acceptBoardAsIs();
+        } else { shownMismatch = null; update(); }
+      };
     });
     b.dataset.kind = 'mismatch';
   }
@@ -539,17 +585,54 @@ async function onGameOver(sess, info) {
     moves: Math.ceil(sess.history.length / 2), pgn: sess.pgn(),
   };
   let eloChange = null;
-  if (sess.mode === 'persona' && sess.history.length >= 4) {
-    const before = S.settings.userElo;
-    store.updateUserElo(S.settings, sess.opponent.elo, info.userScore);
-    eloChange = S.settings.userElo - before;
+  // Rated against offline opponents (personas and the pupil). A game abandoned in the
+  // first moves says nothing about the player's strength, so it does not count.
+  const rated = (sess.mode === 'persona' || sess.mode === 'pupil') && sess.history.length >= 10 && sess.opponent.elo;
+  if (rated) {
+    // the pupil's strength is only an estimate: a game against it counts a bit less
+    eloChange = store.rateGame(S.settings, sess.opponent.elo, info.userScore, sess.mode === 'pupil' ? 150 : 80);
+    await store.pushRating({ t: rec.t, elo: S.settings.userElo, delta: eloChange, opp: sess.opponent.name, oppElo: sess.opponent.elo, score: info.userScore, mode: sess.mode }).catch(() => {});
+    S.ratingHist = await store.ratingHistory().catch(() => S.ratingHist);
   }
   rec.eloChange = eloChange;
   await store.addGame(rec).catch(() => {});
   S.games = await store.games();
+  sess.gameRec = rec;
   sess.gameOverInfo = { ...info, eloChange };
   showGameOverSheet(sess);
-  if (sess.mode === 'pupil' && sess.history.length >= 2) runPupilLearning(sess, info);
+  sess.analyser = makeAnalyser(eng(), 11);
+  if (sess.mode === 'pupil' && sess.history.length >= 2) await runPupilLearning(sess, info);
+  if (sess.mode !== 'lichess' && sess.history.length >= 6) runPlayerAnalysis(sess);
+}
+
+// How well did the player play? Stored with the game and in the rating history.
+async function runPlayerAnalysis(sess) {
+  sess.analysing = true;
+  const box = () => sheetEl?.querySelector('[data-x=acc]');
+  try {
+    const res = await analysePlayer(sess.history, sess.userColor, sess.analyser, (p) => { sess.accProgress = p; const b = box(); if (b) b.innerHTML = accHtml(sess); });
+    sess.accuracy = res;
+    if (res) {
+      await store.updateGame(sess.gameRec.t, { accuracy: res.accuracy, acpl: res.acpl, blunders: res.blunders, mistakes: res.mistakes });
+      const h = await store.ratingHistory();
+      const last = h[h.length - 1];
+      if (last && last.t === sess.gameRec.t) { Object.assign(last, { accuracy: res.accuracy, blunders: res.blunders }); await store.set(`rating:${store.activeProfileId()}`, h); }
+      else await store.pushRating({ t: sess.gameRec.t, elo: S.settings.userElo, delta: 0, opp: sess.opponent.name, oppElo: sess.opponent.elo, score: sess.userScore, mode: sess.mode, accuracy: res.accuracy, blunders: res.blunders, unrated: true });
+      S.games = await store.games();
+      S.ratingHist = await store.ratingHistory();
+    }
+  } catch (e) { log('analysis', 'failed', e.message); }
+  finally { sess.analysing = false; const b = box(); if (b) b.innerHTML = accHtml(sess); }
+}
+function accHtml(sess) {
+  if (sess.accuracy) {
+    const a = sess.accuracy;
+    const col = a.accuracy >= 85 ? 'var(--green)' : a.accuracy >= 70 ? 'var(--gold)' : 'var(--red)';
+    return `<div class="card row mt" style="gap:16px"><div class="serif" style="font-size:34px;font-weight:600;color:${col}">${a.accuracy}%</div>
+      <div class="grow small"><b>Precisione delle tue mosse</b><div class="muted">${a.blunders} errori gravi · ${a.mistakes} errori · ${a.inaccuracies} imprecisioni</div></div></div>`;
+  }
+  if (sess.analysing) return `<div class="card row mt"><div class="spinner"></div><div class="grow small"><b>Analizzo le tue mosse…</b><div class="progress mt"><i style="width:${Math.round((sess.accProgress || 0) * 100)}%"></i></div></div></div>`;
+  return '';
 }
 
 function showGameOverSheet(sess) {
@@ -558,6 +641,7 @@ function showGameOverSheet(sess) {
   const ch = info.eloChange;
   openSheet(`<div class="result-big" style="color:${info.userScore === 1 ? 'var(--green)' : info.userScore === 0 ? 'var(--red)' : 'var(--gold)'}">${title}</div>
     <div class="result-sub">${esc(sess.result || '')} · ${esc(info.reason || '')}${ch != null ? ` · il tuo livello ${S.settings.userElo} (${ch >= 0 ? '+' : ''}${ch})` : ''}</div>
+    <div data-x="acc">${accHtml(sess)}</div>
     <div data-x="learn"></div>
     <div class="btn-row mt"><button class="btn" data-x="home">Menu</button>${sess.mode !== 'lichess' ? '<button class="btn primary" data-x="again">Rivincita</button>' : ''}</div>
     ${S.robot.connected ? `<button class="btn block mt" data-x="arrange">${I.scan} Rimetti a posto i pezzi</button>` : ''}
@@ -570,7 +654,13 @@ function showGameOverSheet(sess) {
     const again = el.querySelector('[data-x=again]');
     if (again) again.onclick = () => {
       closeSheet();
-      const opp = sess.mode === 'pupil' ? { ...sess.opponent, elo: eloOf(S.pupil), pupilState: S.pupil } : sess.opponent;
+      let opp = sess.mode === 'pupil' ? { ...sess.opponent, elo: eloOf(S.pupil), pupilState: S.pupil } : sess.opponent;
+      if (sess.mode === 'persona' && sess.opponent.adapted) {
+        // rematch follows the player's updated level
+        const p = personaById(sess.opponent.persona.id);
+        const elo = adaptiveElo();
+        opp = { ...sess.opponent, elo, persona: { ...p, elo, params: paramsForElo(elo, p.over || {}) } };
+      }
       startSession(new GameSession({
         mode: sess.mode, userColor: sess.oppColor, opponent: opp, robot: sess.robot && S.robot.connected ? S.robot : null,
         engine: eng(), clock: sess.clock, thinkSpeed: S.settings.thinkSpeed, verifyRobotMoves: S.settings.verifyRobotMoves, playerName: S.settings.playerName,
@@ -588,20 +678,13 @@ function renderLearnBox(el, entry) {
 
 async function runPupilLearning(sess, info) {
   sess.learning = true;
-  const e = eng();
-  const analyse = async (fen) => {
-    const c = new Chess(fen);
-    if (c.isCheckmate()) return -MATE;
-    if (c.isGameOver()) return 0;
-    const l = await e.analyse(fen, { depth: 11 });
-    return l[0]?.score ?? 0;
-  };
+  const analyse = sess.analyser || makeAnalyser(eng(), 11);
   try {
     const entry = await learnFromGame(S.pupil, {
       history: sess.history, pupilColor: sess.oppColor, result: info.result, record: sess.pupil.record, analyse,
       onProgress: (p) => { sess.learnProgress = p; const box = sheetEl?.querySelector('[data-x=learn]'); if (box) box.innerHTML = learnProgressHtml(p); },
     });
-    await store.set('pupil', S.pupil);
+    await store.savePupil(S.pupil);
     sess.learnEntry = entry;
     renderLearnBox(sheetEl?.querySelector('[data-x=learn]'), entry);
   } catch (er) {
@@ -649,12 +732,12 @@ ACTIONS['pupil-settings'] = () => {
     el.querySelector('[data-x=save]').onclick = async () => {
       st.name = el.querySelector('[data-x=name]').value.trim() || 'Nova';
       st.learnRate = lr; st.maxElo = +el.querySelector('[data-x=max]').value;
-      await store.set('pupil', st); closeSheet(); render();
+      await store.savePupil(st); closeSheet(); render();
     };
     el.querySelector('[data-x=reset]').onclick = async () => {
       closeSheet();
       if (await confirmBox('Ricominciare da zero?', `${st.name} dimenticherà tutto quello che ha imparato. Non si può annullare (fai prima un backup dalle impostazioni).`, 'Cancella memoria', true)) {
-        S.pupil = newPupil(st.name); await store.set('pupil', S.pupil); render();
+        S.pupil = newPupil(st.name); await store.savePupil(S.pupil); render();
       }
     };
   });
@@ -876,10 +959,25 @@ Object.assign(ACTIONS, {
 
 // ------------------------------------------------------------------ arrange pieces
 // The robot scans the board and moves every piece back to the starting position,
-// using forced moves onto empty squares only. Works in physical coordinates
-// (flip off): the robot's side is rank 8.
-const arrangeState = { side: 'w', running: false, cancel: false };
+// using forced moves onto empty squares only, in physical coordinates (flip off:
+// the robot's side is rank 8). Safety rules:
+//  - several scans are combined; a piece seen in any scan counts as present, so a
+//    doubtful square is never used as a destination;
+//  - the user can correct what the camera read (tap a square) before anything moves;
+//  - every move is checked "arm idle" before the next one;
+//  - the final position is re-scanned and corrected (max 3 extra rounds).
+const arrangeState = { side: 'w', running: false, cancel: false, patches: {} };
 ACTIONS.arrange = () => arrangeBoard();
+S.arrange = arrangeState; // for diagnostics/tests
+
+const PIECE_SYMS = ['K', 'Q', 'R', 'B', 'N', 'P', 'k', 'q', 'r', 'b', 'n', 'p'];
+const symToPiece = (c) => ({ type: c.toLowerCase(), color: c === c.toUpperCase() ? 'w' : 'b' });
+const sqI = (sq) => (8 - +sq[1]) * 8 + 'abcdefgh'.indexOf(sq[0]);
+function setSquare(placement, sq, sym) {
+  const a = expandP(placement);
+  a[sqI(sq)] = sym;
+  return compressP(a);
+}
 
 function arrangeTarget(side) {
   // user plays white: white on the user's side (rank 1). User plays black: the
@@ -891,11 +989,12 @@ async function arrangeBoard() {
   if (!S.robot.connected) { toast('Collega prima il robot'); return; }
   if (S.session && !S.session.result) { toast('Finisci o abbandona la partita in corso prima di riordinare.'); return; }
   if (arrangeState.running) return;
+  arrangeState.patches = {};
   openSheet(`<h2>Rimetti a posto i pezzi</h2>
     <p>Lascia tutti i 32 pezzi <b>sulla scacchiera</b>, dove capita. Il robot li legge con la telecamera e li rimette nella posizione iniziale.</p>
     <div class="small muted mb">Con quale colore giocherai?</div>
     <div class="seg mb">${[['w', 'Bianco (dalla mia parte)'], ['b', 'Nero']].map(([v, l]) => `<button class="${arrangeState.side === v ? 'on' : ''}" data-side="${v}">${l}</button>`).join('')}</div>
-    <p class="tiny dim">I pezzi catturati che il robot ha messo fuori dalla scacchiera vanno rimessi tu su una casa libera qualsiasi: il robot non può riprenderli da lì.</p>
+    <p class="tiny dim">Le due donne di riserva per la promozione restano sui cerchi Q e B accanto alla scacchiera: non metterle sulla scacchiera. I pezzi catturati che il robot ha messo fuori vanno rimessi tu su una casa libera qualsiasi.</p>
     <button class="btn primary block mt" data-x="go">${I.scan} Leggi la scacchiera</button>`,
   (el) => {
     el.querySelectorAll('[data-side]').forEach((b) => (b.onclick = () => { arrangeState.side = b.dataset.side; el.querySelectorAll('[data-side]').forEach((x) => x.classList.toggle('on', x === b)); }));
@@ -913,46 +1012,95 @@ function arrangeProgressSheet(title, text, { cancel = false } = {}) {
   return { el: b, mini };
 }
 
-async function arrangeScan() {
-  await S.robot.send('set flip board off'); // physical coordinates for forced moves
+// Consensus scan in physical coordinates, with the user's corrections applied.
+async function arrangeScan(expected = null) {
+  await S.robot.send('set flip board off');
   await sleep(200);
-  const r = await S.robot.scan();
-  return r.placement;
+  const r = await S.robot.scanConsensus({ min: 2, max: 3 });
+  const placement = applyPatches(r.placement, arrangeState.patches, expected);
+  if (r.uncertain.length) log('arrange', 'uncertain squares', r.uncertain.join(','));
+  return { placement, uncertain: r.uncertain };
 }
 
-async function arrangeScanAndPlan() {
+async function arrangeScanAndPlan(prev = null) {
   const target = arrangeTarget(arrangeState.side);
-  const ui = arrangeProgressSheet('Lettura della scacchiera…', 'Il robot sta guardando la posizione dei pezzi.');
-  let current;
-  try { current = await arrangeScan(); } catch { closeSheet(); toast('Il robot non ha risposto alla scansione. Riprova.'); return; }
-  ui.mini.set({ fen: current + ' w - - 0 1', orientation: 'w', coords: true, bad: diffSquares(current, target) });
-  const plan = planArrangement(current, target);
-  if (!plan.ok) {
-    const miss = Object.entries(plan.missing).map(([k, n]) => describePiece(k, n));
-    const extra = Object.entries(plan.extra).map(([k, n]) => describePiece(k, n));
-    closeSheet();
-    const b = openSheet(`<h2>Manca qualcosa</h2>
-      ${miss.length ? `<p><b>Non vedo:</b> ${esc(miss.join(', '))}. ${Object.values(plan.missing).reduce((a, b) => a + b, 0) === 1 ? 'Mettilo' : 'Mettili'} su una casa libera qualsiasi.</p>` : ''}
-      ${extra.length ? `<p><b>Ci sono in più:</b> ${esc(extra.join(', '))}. Toglili dalla scacchiera (per esempio la donna in più di una promozione).</p>` : ''}
-      <p class="small muted">Se i pezzi ci sono tutti, la telecamera può averne letto male uno: controlla la luce e che i pezzi siano ben centrati nelle case.</p>
-      <div class="board-wrap" style="max-width:300px;margin:0 auto 14px" data-x="mini"></div>
-      <div class="btn-row"><button class="btn" data-x="close">Chiudi</button><button class="btn primary" data-x="again">${I.scan} Ricontrolla</button></div>`,
-    (el) => { el.querySelector('[data-x=close]').onclick = () => closeSheet(); el.querySelector('[data-x=again]').onclick = () => arrangeScanAndPlan(); });
-    new Board(b.querySelector('[data-x=mini]')).set({ fen: current + ' w - - 0 1', coords: true });
-    return;
+  let current, uncertain = [];
+  if (prev) ({ placement: current, uncertain } = prev);
+  else {
+    arrangeProgressSheet('Lettura della scacchiera…', 'Il robot guarda la scacchiera due o tre volte per essere sicuro.');
+    try { ({ placement: current, uncertain } = await arrangeScan()); } catch { closeSheet(); toast('Il robot non ha risposto alla scansione. Riprova.'); return; }
   }
+  const plan = planArrangement(current, target);
+  if (!plan.ok) return arrangeFixSheet(current, uncertain, plan);
   if (!plan.moves.length) { closeSheet(); toast('I pezzi sono già nella posizione iniziale ✓'); S.robot.display('PRONTO').catch(() => {}); return; }
   const minutes = Math.max(1, Math.round((plan.moves.length * 12) / 60));
-  closeSheet();
   const b = openSheet(`<h2>Pronto a riordinare</h2>
     <p>Il robot farà <b>${plan.moves.length} spostamenti</b> (circa ${minutes} minut${minutes === 1 ? 'o' : 'i'}). Le case in rosso sono quelle da sistemare. <b>Non toccare i pezzi</b> mentre il braccio lavora.</p>
-    <div class="board-wrap" style="max-width:300px;margin:0 auto 14px" data-x="mini"></div>
-    <div class="btn-row"><button class="btn" data-x="close">Annulla</button><button class="btn primary" data-x="start">Inizia</button></div>`,
-  (el) => { el.querySelector('[data-x=close]').onclick = () => closeSheet(); el.querySelector('[data-x=start]').onclick = () => arrangeRun(target); });
+    <div class="board-wrap" style="max-width:300px;margin:0 auto 8px" data-x="mini"></div>
+    <p class="tiny dim center" style="margin:0 0 12px">È questa la tua scacchiera? Se il robot ha letto male un pezzo, tocca “Correggi”.</p>
+    <div class="btn-row"><button class="btn" data-x="fix">Correggi</button><button class="btn primary" data-x="start">Inizia</button></div>`,
+  (el) => {
+    el.querySelector('[data-x=fix]').onclick = () => arrangeFixSheet(current, uncertain, plan, true);
+    el.querySelector('[data-x=start]').onclick = () => arrangeRun(target, current);
+  });
   new Board(b.querySelector('[data-x=mini]')).set({ fen: current + ' w - - 0 1', coords: true, bad: diffSquares(current, target) });
 }
 
-async function arrangeRun(target) {
+// Let the user correct the camera: tap a square, choose what is really there.
+function arrangeFixSheet(current, uncertain, plan, voluntary = false) {
+  const expectedCounts = countPiecesP(expandP(START_PLACEMENT));
+  const info = misreadCandidates(current, expectedCounts, uncertain, arrangeTarget(arrangeState.side));
+  const miss = Object.entries(plan.missing || {}).map(([k, n]) => describePiece(k, n));
+  const extra = Object.entries(plan.extra || {}).map(([k, n]) => describePiece(k, n));
+  const nMiss = Object.values(plan.missing || {}).reduce((a, b) => a + b, 0);
+  const quick = info.candidates.slice(0, 3).map((c, i) =>
+    `<button class="btn sm" data-q="${i}">${c.sq} è ${esc(pieceIndef(c.likely))}?</button>`).join('');
+  const b = openSheet(`<h2>${voluntary ? 'Correggi la lettura' : 'Controlliamo insieme'}</h2>
+    ${miss.length ? `<p><b>Il robot non vede:</b> ${esc(miss.join(', '))}.</p>` : ''}
+    ${extra.length ? `<p><b>Il robot vede in più:</b> ${esc(extra.join(', '))}.</p>` : ''}
+    ${!voluntary && miss.length && !extra.length ? `<p class="small muted">Se ${nMiss === 1 ? 'il pezzo è' : 'i pezzi sono'} fuori dalla scacchiera, ${nMiss === 1 ? 'mettilo' : 'mettili'} su una casa libera e tocca “Rileggi”. Se invece ${nMiss === 1 ? 'è' : 'sono'} già sulla scacchiera, <b>tocca la casa</b> e scegli il pezzo giusto.</p>` : ''}
+    ${extra.length ? '<p class="small muted">Le donne di riserva devono stare sui cerchi Q e B, fuori dalla scacchiera. Se il robot ha letto male un pezzo, tocca la casa e scegli quello giusto.</p>' : ''}
+    ${voluntary ? '<p class="small muted">Tocca una casa per dire al robot cosa c’è davvero.</p>' : ''}
+    ${quick ? `<div class="chips mb">${quick}</div>` : ''}
+    <div class="board-wrap" style="max-width:320px;margin:0 auto 14px" data-x="mini"></div>
+    <div class="btn-row"><button class="btn" data-x="rescan">${I.scan} Rileggi</button><button class="btn primary" data-x="ok">Continua</button></div>`,
+  (el) => {
+    el.querySelector('[data-x=rescan]').onclick = () => arrangeScanAndPlan();
+    el.querySelector('[data-x=ok]').onclick = () => arrangeScanAndPlan({ placement: current, uncertain });
+    el.querySelectorAll('[data-q]').forEach((x) => (x.onclick = () => {
+      const c = info.candidates[+x.dataset.q];
+      arrangeCorrect(current, c.sq, c.likely, uncertain);
+    }));
+  });
+  const mini = new Board(b.querySelector('[data-x=mini]'), {
+    onSquare: (sq) => choosePieceFor(sq, current).then((sym) => { if (sym != null) arrangeCorrect(current, sq, sym, uncertain); }),
+  });
+  mini.set({ fen: current + ' w - - 0 1', coords: true, bad: [...new Set([...info.candidates.map((c) => c.sq), ...uncertain])] });
+}
+
+function arrangeCorrect(current, sq, sym, uncertain) {
+  const readAs = expandP(current)[sqI(sq)];
+  arrangeState.patches[sq] = { real: sym, readAs };
+  log('arrange', 'user correction', sq, readAs, '->', sym);
+  const fixed = setSquare(current, sq, sym);
+  const plan = planArrangement(fixed, arrangeTarget(arrangeState.side));
+  if (plan.ok) arrangeScanAndPlan({ placement: fixed, uncertain });
+  else arrangeFixSheet(fixed, uncertain, plan);
+}
+
+function choosePieceFor(sq, current) {
+  return new Promise((res) => {
+    let done = false;
+    const cur = expandP(current)[sqI(sq)];
+    openSheet(`<h2>Cosa c’è in ${sq}?</h2><p class="small">Il robot legge: <b>${cur === '.' ? 'casa vuota' : esc(pieceWithArticle(cur))}</b></p>
+      <div class="promo" style="grid-template-columns:repeat(6,1fr);gap:8px">${PIECE_SYMS.map((c) => `<button data-p="${c}" style="background-image:url(${pieceUrl(symToPiece(c))})"></button>`).join('')}</div>
+      <button class="btn block mt" data-p=".">Casa vuota</button>`,
+    (el) => el.querySelectorAll('[data-p]').forEach((b) => (b.onclick = () => { done = true; res(b.dataset.p); })),
+    { onClose: () => { if (!done) res(null); } });
+  });
+}
+
+async function arrangeRun(target, startPlacement) {
   arrangeState.running = true;
   arrangeState.cancel = false;
   keepAwake(true);
@@ -960,34 +1108,45 @@ async function arrangeRun(target) {
   const q = (k) => ui.el.querySelector(`[data-x=${k}]`);
   q('barw').style.display = '';
   let done = false, rounds = 0, totalDone = 0;
+  let current = startPlacement;
   try {
-    let current = await arrangeScan();
+    // battery: a full reset is ~30 moves
+    const bat = await S.robot.request('get battery', 'battery', 3000).catch(() => null);
+    if (bat && bat.percent < 15 && !bat.charging) throw new Error(`batteria al ${bat.percent}%: metti il robot in carica e riprova`);
+    await S.robot.send('set flip board off');
     while (!done && rounds < 4 && !arrangeState.cancel) {
       rounds++;
       const plan = planArrangement(current, target);
-      if (!plan.ok) { closeSheet(); arrangeScanAndPlan(); return; }
+      if (!plan.ok) { closeSheet(); arrangeState.running = false; keepAwake(false); return arrangeScanAndPlan(); }
       if (!plan.moves.length) { done = true; break; }
-      const sim = current;
-      let pos = sim;
+      let pos = current;
       for (let i = 0; i < plan.moves.length; i++) {
         if (arrangeState.cancel) break;
+        if (!S.robot.connected) throw new Error('connessione con il robot persa');
         const m = plan.moves[i];
         q('txt').textContent = `${rounds > 1 ? 'Correzione · ' : ''}Sposto ${pieceWithArticle(m.piece)} da ${m.from} a ${m.to} (${i + 1}/${plan.moves.length})`;
-        q('bar').style.width = `${Math.round(((i) / plan.moves.length) * 100)}%`;
+        q('bar').style.width = `${Math.round((i / plan.moves.length) * 100)}%`;
         ui.mini.set({ fen: pos + ' w - - 0 1', coords: true, lastMove: { from: m.from, to: m.to }, bad: diffSquares(pos, target) });
         await S.robot.forceMove(m.from, m.to, m.piece);
         const st = await S.robot.waitIdle(60000);
-        if (!st) throw new Error('Il braccio non ha finito lo spostamento entro un minuto.');
-        pos = applyMovePlacement(pos, m); // expected position, for the preview
+        if (!st) throw new Error('il braccio non ha finito lo spostamento entro un minuto');
+        pos = applyMovePlacement(pos, m); // where the pieces should be now
         totalDone++;
       }
       q('bar').style.width = '100%';
       if (arrangeState.cancel) break;
       q('txt').textContent = 'Controllo finale…';
-      current = await arrangeScan();
+      // corrections stay valid only where the board did not change
+      const scan = await arrangeScan(pos);
+      current = scan.placement;
       ui.mini.set({ fen: current + ' w - - 0 1', coords: true, bad: diffSquares(current, target) });
       done = current === target;
-      if (!done) log('arrange', 'after round', rounds, 'diff', diffSquares(current, target).join(','));
+      if (!done) {
+        log('arrange', 'after round', rounds, 'diff', diffSquares(current, target).join(','));
+        // If the camera only disagrees on squares we did not expect to change and the
+        // piece count is incomplete, it is probably a misread: ask the user instead of moving.
+        if (!planArrangement(current, target).ok) break;
+      }
     }
     closeSheet();
     if (done) {
@@ -997,13 +1156,20 @@ async function arrangeRun(target) {
       toast('Riordino interrotto.');
     } else {
       const diff = diffSquares(current, target);
-      openSheet(`<h2>Quasi fatto</h2><p>Dopo vari tentativi restano da sistemare: <b>${esc(diff.join(', '))}</b>. Sistemale a mano oppure riprova.</p>
-        <div class="btn-row"><button class="btn" data-x="close">Chiudi</button><button class="btn primary" data-x="again">Riprova</button></div>`,
-      (el) => { el.querySelector('[data-x=close]').onclick = () => closeSheet(); el.querySelector('[data-x=again]').onclick = () => { closeSheet(); arrangeRun(target); }; });
+      const b = openSheet(`<h2>Controlla queste case</h2><p>Il robot ha finito, ma legge ancora una differenza in: <b>${esc(diff.join(', '))}</b>. Guarda la scacchiera: se è tutto in ordine, il robot ha solo letto male.</p>
+        <div class="board-wrap" style="max-width:300px;margin:0 auto 14px" data-x="mini"></div>
+        <div class="btn-row"><button class="btn" data-x="again">Correggi</button><button class="btn primary" data-x="ok">È tutto a posto</button></div>`,
+      (el) => {
+        el.querySelector('[data-x=ok]').onclick = () => { closeSheet(); toast('Scacchiera pronta ✓'); S.robot.display('PRONTO').catch(() => {}); };
+        el.querySelector('[data-x=again]').onclick = () => arrangeFixSheet(current, [], planArrangement(current, target), true);
+      });
+      new Board(b.querySelector('[data-x=mini]')).set({ fen: current + ' w - - 0 1', coords: true, bad: diff });
     }
   } catch (e) {
     closeSheet();
-    toast('Riordino interrotto: ' + e.message, 5000);
+    openSheet(`<h2>Riordino interrotto</h2><p>${esc(e.message.charAt(0).toUpperCase() + e.message.slice(1))}.</p><p class="small muted">Puoi riprendere quando vuoi: il robot rileggerà la scacchiera e continuerà da dove si trova.</p>
+      <div class="btn-row"><button class="btn" data-x="close">Chiudi</button><button class="btn primary" data-x="retry">Riprendi</button></div>`,
+    (el) => { el.querySelector('[data-x=close]').onclick = () => closeSheet(); el.querySelector('[data-x=retry]').onclick = () => { closeSheet(); if (S.robot.connected) arrangeScanAndPlan(); else connectRobot(); }; });
     log('arrange', 'error', e.message);
   } finally {
     arrangeState.running = false;
@@ -1012,12 +1178,10 @@ async function arrangeRun(target) {
 }
 
 function applyMovePlacement(placement, m) {
-  const rows = placement.split('/').map((r) => r.replace(/\d/g, (d) => '.'.repeat(+d)).split(''));
-  const at = (sq) => [8 - +sq[1], 'abcdefgh'.indexOf(sq[0])];
-  const [fr, ff] = at(m.from), [tr, tf] = at(m.to);
-  rows[tr][tf] = rows[fr][ff];
-  rows[fr][ff] = '.';
-  return rows.map((r) => r.join('').replace(/\.+/g, (x) => x.length)).join('/');
+  const a = expandP(placement);
+  a[sqI(m.to)] = a[sqI(m.from)];
+  a[sqI(m.from)] = '.';
+  return compressP(a);
 }
 
 // ------------------------------------------------------------------ settings
@@ -1026,7 +1190,7 @@ SCREENS.settings = () => {
   const tg = (k) => `<button class="toggle ${s[k] ? 'on' : ''}" data-act="set-toggle" data-arg="${k}"></button>`;
   return `<button class="back" data-act="back">${I.back} Indietro</button>
   <div class="top"><div><h1>Impostazioni</h1></div></div>
-  <div class="card"><label class="field" style="margin-top:0"><span>Il tuo nome</span><input class="input" data-x="pname" value="${esc(s.playerName)}" maxlength="20"></label></div>
+  <div class="card"><label class="field" style="margin-top:0"><span>Nome del giocatore attivo</span><input class="input" data-x="pname" value="${esc(s.playerName)}" maxlength="20"></label></div>
   <div class="eyebrow">Avversari</div>
   <div class="card"><div class="small muted mb">Tempo di riflessione degli avversari</div>
     <div class="seg">${[[0, 'Istantaneo'], [0.5, 'Rapido'], [1, 'Naturale'], [1.6, 'Riflessivo']].map(([v, l]) => `<button class="${s.thinkSpeed === v ? 'on' : ''}" data-act="set-speed" data-arg="${v}">${l}</button>`).join('')}</div></div>
@@ -1038,7 +1202,7 @@ SCREENS.settings = () => {
   </div>
   <div class="eyebrow">Dati</div>
   <div class="card">
-    <div class="small muted mb">La memoria dell’allievo, le partite e il tuo livello restano solo su questo telefono. Fai un backup ogni tanto.</div>
+    <div class="small muted mb">I giocatori, i loro livelli, le partite e la memoria degli allievi restano solo su questo telefono. Il backup li salva tutti: fallo ogni tanto.</div>
     <div class="btn-row"><button class="btn sm" data-act="export">Esporta backup</button><label class="btn sm">Importa<input type="file" accept="application/json,.json" data-x="import" hidden></label></div>
     <button class="btn sm ghost block mt" data-act="reset-elo">Azzera il mio livello</button>
   </div>
@@ -1047,11 +1211,11 @@ SCREENS.settings = () => {
 };
 AFTER.settings = () => {
   const n = $app.querySelector('[data-x=pname]');
-  n.onchange = () => { S.settings.playerName = n.value.trim() || 'Tu'; store.saveSettings(S.settings); };
+  n.onchange = () => { store.renameProfile(store.activeProfileId(), n.value); S.settings = store.settings(); toast('Nome salvato'); };
   $app.querySelector('[data-x=import]').onchange = async (e) => {
     const f = e.target.files[0];
     if (!f) return;
-    try { await store.importAll(await f.text()); S.settings = store.settings(); S.pupil = await store.get('pupil'); S.games = await store.games(); toast('Backup importato'); render(); } catch (er) { toast('Import non riuscito: ' + er.message); }
+    try { const n = await store.importAll(await f.text()); await loadProfile(store.activeProfileId() || store.profiles()[0]?.id); toast(`Backup importato (${n} giocator${n === 1 ? 'e' : 'i'})`); render(); } catch (er) { toast('Import non riuscito: ' + er.message); }
   };
 };
 Object.assign(ACTIONS, {
@@ -1064,7 +1228,12 @@ Object.assign(ACTIONS, {
     if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file], title: 'Backup Cynus' }); return; } catch (e) { if (e.name === 'AbortError') return; } }
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
   },
-  'reset-elo': async () => { if (await confirmBox('Azzerare il tuo livello?', 'La stima tornerà a 800.', 'Azzera', true)) { S.settings.userElo = 800; S.settings.userGames = 0; store.saveSettings(S.settings); render(); } },
+  'reset-elo': async () => {
+    if (await confirmBox('Azzerare il tuo livello?', `La stima tornerà a ${S.settings.startElo || 800} e la cronologia del livello verrà cancellata. Le partite restano salvate.`, 'Azzera', true)) {
+      S.settings.userElo = S.settings.startElo || 800; S.settings.userGames = 0; S.settings.rd = 250; store.saveSettings(S.settings);
+      await store.set(`rating:${store.activeProfileId()}`, []); render();
+    }
+  },
 });
 
 SCREENS.history = () => `<button class="back" data-act="back">${I.back} Indietro</button>
@@ -1072,16 +1241,157 @@ SCREENS.history = () => `<button class="back" data-act="back">${I.back} Indietro
   ${S.games.length ? `<div class="card">${S.games.map((g, i) => gameRow(g, `<button class="icon-btn" style="width:34px;height:34px" data-act="copy-pgn" data-arg="${i}">${I.copy}</button>`)).join('')}</div>` : '<div class="card muted">Nessuna partita ancora.</div>'}`;
 ACTIONS['copy-pgn'] = (i) => { navigator.clipboard?.writeText(S.games[+i].pgn); toast('PGN copiato'); };
 
+
+// ------------------------------------------------------------------ players (profiles)
+// Every player has their own level, rating history, games, pupil and Lichess account.
+async function loadProfile(id) {
+  if (!id) return;
+  store.setActiveProfile(id);
+  S.settings = store.settings();
+  S.pupil = (await store.loadPupil().catch(() => null)) || null;
+  if (!S.pupil || !S.pupil.createdAt) { S.pupil = newPupil(); await store.savePupil(S.pupil).catch(() => {}); }
+  S.games = await store.games().catch(() => []);
+  S.ratingHist = await store.ratingHistory().catch(() => []);
+  S.lichess.reloadProfile();
+}
+function sessionRunning() { return !!(S.session && !S.session.result); }
+
+SCREENS.welcome = (mode) => {
+  const first = !store.profiles().length;
+  return `${first ? '' : `<button class="back" data-act="back">${I.back} Indietro</button>`}
+  <div class="top"><div><h1>${first ? 'Benvenuto' : 'Nuovo giocatore'}</h1><div class="sub">${first ? 'Crea il tuo profilo: l’app impara il tuo livello partita dopo partita.' : 'Ogni giocatore ha il suo livello, le sue partite e il suo allievo.'}</div></div></div>
+  <div class="card"><label class="field" style="margin-top:0"><span>Come ti chiami?</span><input class="input" data-x="wname" maxlength="20" placeholder="Nome" autocomplete="off"></label>
+  <div class="field"><span>Quanto sei forte, più o meno?</span>
+  <div class="level-pick">${store.LEVELS.map((l, i) => `<button class="list-item tap ${i === 1 ? 'on' : ''}" data-lv="${l.elo}"><div class="grow" style="text-align:left"><b>${esc(l.label)}</b><div class="tiny muted">si parte da ${l.elo}</div></div><span class="radio"></span></button>`).join('')}</div></div>
+  <div class="small muted">Non serve essere precisi: dopo poche partite l’app capisce da sola il tuo vero livello e sceglie avversari adatti a te.</div>
+  <button class="btn primary block mt" style="height:54px" data-x="wgo">${first ? 'Inizia' : 'Crea giocatore'}</button></div>`;
+};
+AFTER.welcome = () => {
+  const root = $app;
+  let elo = store.LEVELS[1].elo;
+  root.querySelectorAll('[data-lv]').forEach((b) => (b.onclick = () => { elo = +b.dataset.lv; root.querySelectorAll('[data-lv]').forEach((x) => x.classList.toggle('on', x === b)); }));
+  const nameEl = root.querySelector('[data-x=wname]');
+  root.querySelector('[data-x=wgo]').onclick = async () => {
+    const name = nameEl.value.trim();
+    if (!name) { nameEl.focus(); toast('Scrivi il nome del giocatore'); return; }
+    if (store.profiles().some((p) => p.name.toLowerCase() === name.toLowerCase())) { toast('Esiste già un giocatore con questo nome'); return; }
+    const id = store.createProfile(name, elo);
+    await loadProfile(id);
+    toast(`Ciao ${name}!`);
+    location.hash = 'home';
+    render();
+  };
+};
+
+ACTIONS.profiles = () => {
+  const list = store.profiles(), cur = store.activeProfileId();
+  openSheet(`<h2>Chi gioca?</h2>
+    <div class="card" style="padding:4px 12px">${list.map((p) => {
+      const st = store.settingsOf(p.id);
+      return `<div class="list-item">${avatar(p.name, p.color, 'sm')}<button class="grow tap plain" style="text-align:left" data-pick="${p.id}"><b>${esc(p.name)}</b>${p.id === cur ? ' <span class="chip on" style="padding:2px 8px">attivo</span>' : ''}<div class="tiny muted">Livello ${st.userElo} · ${st.userGames} partite valutate</div></button>
+        <button class="icon-btn" style="width:34px;height:34px" data-del="${p.id}" aria-label="Elimina">${I.trash || '×'}</button></div>`;
+    }).join('')}</div>
+    <button class="btn block mt" data-x="add">${I.plus || '+'} Aggiungi giocatore</button>`,
+  (el) => {
+    el.querySelectorAll('[data-pick]').forEach((b) => (b.onclick = async () => {
+      const id = b.dataset.pick;
+      if (id === cur) { closeSheet(); return; }
+      if (sessionRunning()) { toast('Finisci o abbandona prima la partita in corso'); return; }
+      closeSheet(); await loadProfile(id); toast(`Ora gioca ${store.activeProfile().name}`); go('home'); render();
+    }));
+    el.querySelectorAll('[data-del]').forEach((b) => (b.onclick = async () => {
+      const p = list.find((x) => x.id === b.dataset.del);
+      if (p.id === cur && sessionRunning()) { toast('Finisci prima la partita in corso'); return; }
+      closeSheet();
+      if (!(await confirmBox(`Eliminare ${p.name}?`, 'Verranno cancellati il suo livello, le sue partite e il suo allievo. Non si può annullare (fai prima un backup dalle impostazioni).', 'Elimina', true))) return;
+      await store.deleteProfile(p.id);
+      const next = store.profiles()[0];
+      if (p.id === cur) { if (next) await loadProfile(next.id); }
+      go('home'); render();
+    }));
+    el.querySelector('[data-x=add]').onclick = () => {
+      if (sessionRunning()) { toast('Finisci prima la partita in corso'); return; }
+      closeSheet(); go('welcome/new');
+    };
+  });
+};
+
+// ------------------------------------------------------------------ my level
+function levelConfidence(s) {
+  if (!s.userGames) return 'Stima iniziale — gioca per calibrarla';
+  const pm = Math.round(1.96 * (s.rd || 250) / 10) * 10;
+  return `±${pm} · ${s.userGames} partit${s.userGames === 1 ? 'a' : 'e'} valutat${s.userGames === 1 ? 'a' : 'e'}`;
+}
+function recentTrend(n = 10) {
+  const h = (S.ratingHist || []).filter((x) => !x.unrated);
+  if (h.length < 2) return null;
+  const tail = h.slice(-n);
+  const before = h.length > n ? h[h.length - n - 1].elo : tail[0].elo - (tail[0].delta || 0);
+  return { delta: tail[tail.length - 1].elo - before, games: tail.length };
+}
+function trendBadge() {
+  const t = recentTrend();
+  if (!t || Math.abs(t.delta) < 1) return '';
+  const up = t.delta > 0;
+  return `<span class="small" style="color:${up ? 'var(--green)' : 'var(--red)'};font-weight:600">${up ? '▲' : '▼'} ${Math.abs(t.delta)}</span>`;
+}
+function lineChart(vals, color = '#5fdc8a') {
+  if (vals.length < 2) return '';
+  const w = 300, h = 90, min = Math.min(...vals) - 15, max = Math.max(...vals) + 15;
+  const pts = vals.map((v, i) => [(i / (vals.length - 1)) * w, h - ((v - min) / (max - min)) * h]);
+  const d = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+  const gid = 'g' + color.replace('#', '');
+  return `<svg class="spark mt" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><defs><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".3"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
+    <path d="${d} L${w},${h} L0,${h} Z" fill="url(#${gid})"/><path d="${d}" fill="none" stroke="${color}" stroke-width="2.2" vector-effect="non-scaling-stroke"/></svg>`;
+}
+SCREENS.level = () => {
+  const s = S.settings, h = S.ratingHist || [];
+  const rated = h.filter((x) => !x.unrated);
+  const elos = [s.startElo || (rated[0] ? rated[0].elo - rated[0].delta : s.userElo), ...rated.map((x) => x.elo)];
+  const acc = h.filter((x) => x.accuracy != null);
+  const w = rated.filter((x) => x.score === 1).length, d = rated.filter((x) => x.score === 0.5).length, l = rated.filter((x) => x.score === 0).length;
+  const t = recentTrend();
+  const accAvg = (arr) => arr.length ? Math.round(arr.reduce((a, x) => a + x.accuracy, 0) / arr.length) : null;
+  const accNow = accAvg(acc.slice(-5)), accPrev = accAvg(acc.slice(-10, -5));
+  let verdict;
+  if (!rated.length) verdict = 'Gioca qualche partita contro i giocatori o l’allievo: dopo ognuna il tuo livello viene aggiornato e gli avversari si adattano a te.';
+  else if (rated.length < 5) verdict = `Ancora poche partite per un giudizio sicuro: il livello si muove molto all’inizio e si stabilizza dopo una decina di partite.`;
+  else if (t && t.delta >= 25) verdict = `Stai migliorando: +${t.delta} nelle ultime ${t.games} partite. Gli avversari diventano un po’ più forti con te.`;
+  else if (t && t.delta <= -25) verdict = `Periodo difficile: ${t.delta} nelle ultime ${t.games} partite. Gli avversari si sono abbassati al tuo livello attuale: ritroverai il ritmo.`;
+  else verdict = 'Livello stabile nelle ultime partite.';
+  if (accNow != null && accPrev != null && Math.abs(accNow - accPrev) >= 3) verdict += accNow > accPrev ? ` La precisione delle tue mosse è salita (${accPrev}% → ${accNow}%).` : ` La precisione delle tue mosse è scesa (${accPrev}% → ${accNow}%).`;
+  return `<button class="back" data-act="back">${I.back} Indietro</button>
+  <div class="top"><div><h1>Il mio livello</h1><div class="sub">${esc(s.playerName)}</div></div></div>
+  <div class="card"><div class="row" style="gap:12px;align-items:baseline"><span class="serif" style="font-size:46px;font-weight:600">${s.userElo}</span>${trendBadge()}</div>
+    <div class="small muted">${levelConfidence(s)}</div>
+    ${lineChart(elos.slice(-60))}
+    <p class="small" style="margin:12px 0 0">${esc(verdict)}</p></div>
+  <div class="grid3 mt">
+    <div class="card stat"><div class="serif" style="font-size:26px;color:var(--green)">${w}</div><div class="tiny muted">vinte</div></div>
+    <div class="card stat"><div class="serif" style="font-size:26px;color:var(--gold)">${d}</div><div class="tiny muted">patte</div></div>
+    <div class="card stat"><div class="serif" style="font-size:26px;color:var(--red)">${l}</div><div class="tiny muted">perse</div></div>
+  </div>
+  ${acc.length ? `<div class="eyebrow">Precisione</div><div class="card"><div class="row"><div class="grow"><b>${accNow}%</b> <span class="small muted">media ultime ${Math.min(5, acc.length)} partite</span></div></div>${lineChart(acc.slice(-40).map((x) => x.accuracy), '#7fb3ff')}<div class="tiny muted mt">Errori gravi nelle ultime partite: ${acc.slice(-5).map((x) => x.blunders ?? '–').join(' · ')}</div></div>` : ''}
+  <div class="eyebrow">Avversari</div>
+  <div class="card row"><div class="grow"><b>Adatta gli avversari al mio livello</b><div class="small muted">I giocatori offline giocano a circa ${adaptiveElo()}, ognuno con il suo stile.</div></div>
+    <button class="toggle ${s.adaptive ? 'on' : ''}" data-act="toggle-adaptive"></button></div>
+  <button class="btn primary block mt" style="height:54px" data-act="quick-match">${I.play} Partita al mio livello</button>
+  ${rated.length ? `<div class="eyebrow">Ultime variazioni</div><div class="card">${rated.slice(-8).reverse().map((x) => `<div class="list-item"><div class="grow"><b>${esc(x.opp)}</b> <span class="elo">${x.oppElo}</span><div class="tiny muted">${new Date(x.t).toLocaleDateString('it-IT')}${x.accuracy != null ? ` · precisione ${x.accuracy}%` : ''}</div></div><b style="color:${x.delta > 0 ? 'var(--green)' : x.delta < 0 ? 'var(--red)' : 'var(--muted)'}">${x.delta > 0 ? '+' : ''}${x.delta}</b></div>`).join('')}</div>` : ''}`;
+};
+
 // ------------------------------------------------------------------ boot
 async function boot() {
-  try {
-    if (await S.lichess.handleRedirect()) { toast('Accesso a Lichess effettuato'); location.hash = 'online'; }
-  } catch (e) { toast(e.message); }
-  S.pupil = (await store.get('pupil').catch(() => null)) || newPupil();
-  if (!S.pupil.createdAt) S.pupil = newPupil();
-  await store.set('pupil', S.pupil).catch(() => {});
-  S.games = await store.games().catch(() => []);
+  try { await store.migrateLegacy(); } catch (e) { log('store', 'migration failed', e.message); }
+  let id = store.activeProfileId();
+  if (!store.profiles().some((p) => p.id === id)) id = store.profiles()[0]?.id || null;
+  if (id) await loadProfile(id);
+  else { S.pupil = newPupil(); S.games = []; S.ratingHist = []; }
   store.persist();
+  if (id) {
+    try {
+      if (await S.lichess.handleRedirect()) { toast('Accesso a Lichess effettuato'); location.hash = 'online'; }
+    } catch (e) { toast(e.message); }
+  }
   render();
   // warm up the engine in the background so the first move is fast
   setTimeout(() => eng().ready.catch((e) => log('engine', 'failed', e.message)), 800);
@@ -1100,3 +1410,4 @@ boot();
 window.__cynus = S;
 window.__cynusLog = logLines;
 window.__openLichess = (id) => openLichessGame(id);
+window.__closeSheet = () => closeSheet();

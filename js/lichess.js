@@ -6,7 +6,8 @@ import { Emitter, log } from './util.js';
 const HOST = 'https://lichess.org';
 const CLIENT_ID = 'cynus-robot-companion';
 const SCOPES = 'board:play challenge:write';
-const LS_TOKEN = 'lichess.token';
+// token is stored per player profile
+const LS_TOKEN = () => `lichess.token:${localStorage.getItem('activeProfile') || 'default'}`;
 const LS_PKCE = 'lichess.pkce';
 
 const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -15,11 +16,19 @@ const redirectUri = () => location.origin + location.pathname;
 export class Lichess extends Emitter {
   constructor() {
     super();
-    this.token = localStorage.getItem(LS_TOKEN) || null;
+    this.token = localStorage.getItem(LS_TOKEN()) || null;
     this.account = null;
     this.eventAbort = null;
   }
   get loggedIn() { return !!this.token; }
+
+  // Called when the active player profile changes.
+  reloadProfile() {
+    this.stopEvents();
+    this.account = null;
+    this.token = localStorage.getItem(LS_TOKEN()) || null;
+    this.emit('auth', !!this.token);
+  }
 
   async login() {
     const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
@@ -59,7 +68,7 @@ export class Lichess extends Emitter {
 
   setToken(t) {
     this.token = t;
-    if (t) localStorage.setItem(LS_TOKEN, t); else localStorage.removeItem(LS_TOKEN);
+    if (t) localStorage.setItem(LS_TOKEN(), t); else localStorage.removeItem(LS_TOKEN());
     this.emit('auth', !!t);
   }
 

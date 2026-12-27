@@ -109,4 +109,10 @@ export function pieceWithArticle(sym) {
   const art = fem ? 'la ' : name === 'alfiere' ? "l'" : 'il ';
   return `${art}${name} ${white ? 'bianc' : 'ner'}${fem ? 'a' : 'o'}`;
 }
+// "un cavallo nero", "una torre bianca"
+export function pieceIndef(sym) {
+  const name = NAMES[sym.toLowerCase()];
+  const fem = name === 'torre' || name === 'donna';
+  return `${fem ? 'una' : 'un'} ${name} ${sym === sym.toUpperCase() ? 'bianc' : 'ner'}${fem ? 'a' : 'o'}`;
+}
 export { FILES };

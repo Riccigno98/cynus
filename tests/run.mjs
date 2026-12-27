@@ -11,6 +11,11 @@ import { PupilPlayer, newPupil, learnFromGame, eloOf } from '../js/pupil.js';
 import { parseRobotLine } from '../js/cynus.js';
 import { setRng, mulberry32, random } from '../js/util.js';
 import { planArrangement, START_PLACEMENT } from '../js/arrange.js';
+import { consensus, applyPatches, misreadCandidates } from '../js/vision.js';
+import { winPct, moveAccuracy, makeAnalyser, analysePlayer } from '../js/analysis.js';
+// minimal localStorage for store.js (profiles/settings/rating live there)
+globalThis.localStorage = { _m: new Map(), getItem(k) { return this._m.has(k) ? this._m.get(k) : null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } };
+const store = await import('../js/store.js');
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 let failures = 0;
@@ -176,6 +181,78 @@ await test('pupil plays and learns', async () => {
   console.log('     diary:', entry.text.join(' | '));
   assert.ok(eloOf(st) > e0, 'elo should grow');
   assert.equal(st.games, 1);
+});
+
+console.log('vision');
+await test('consensus: a piece seen once keeps the square occupied', () => {
+  const a = START_PLACEMENT;
+  const b = START_PLACEMENT.replace('rnbqkbnr', 'r1bqkbnr'); // b8 knight not seen
+  const r = consensus([b, b, a]);
+  assert.equal(r.placement, START_PLACEMENT);
+  assert.deepEqual(r.uncertain, ['b8']);
+  const c = START_PLACEMENT.replace('rnbqkbnr', 'rbbqkbnr'); // b8 read as bishop in one scan
+  assert.equal(consensus([c, a, a]).placement, START_PLACEMENT);
+});
+await test('patches: applied only while the board there is unchanged', () => {
+  const blind = START_PLACEMENT.replace('rnbqkbnr', 'r1bqkbnr');
+  const patches = { b8: { real: 'n', readAs: '.' } };
+  assert.equal(applyPatches(blind, patches, START_PLACEMENT), START_PLACEMENT);
+  // knight left b8 (expected empty there now): patch must not invent a piece
+  const after = START_PLACEMENT.replace('rnbqkbnr', 'r1bqkbnr');
+  assert.equal(applyPatches(blind, patches, after), blind);
+  // camera now reads something else: trust the camera
+  const other = START_PLACEMENT.replace('rnbqkbnr', 'rpbqkbnr');
+  assert.equal(applyPatches(other, patches, START_PLACEMENT), other);
+});
+await test('misread candidates: invisible b8 knight and knight read as bishop', () => {
+  const counts = {}; for (const x of expand(START_PLACEMENT)) if (x !== '.') counts[x] = (counts[x] || 0) + 1;
+  const blind = START_PLACEMENT.replace('rnbqkbnr', 'r1bqkbnr');
+  const r1 = misreadCandidates(blind, counts, [], START_PLACEMENT);
+  assert.deepEqual(r1.missing, ['n']);
+  assert.equal(r1.candidates[0].sq, 'b8');
+  assert.equal(r1.candidates[0].likely, 'n');
+  const asB = START_PLACEMENT.replace('rnbqkbnr', 'rbbqkbnr');
+  const r2 = misreadCandidates(asB, counts, ['b8']);
+  assert.equal(r2.candidates[0].sq, 'b8');
+  assert.equal(r2.candidates[0].likely, 'n');
+});
+
+console.log('rating & analysis');
+await test('Glicko rating: fast at first, stable later, symmetric', () => {
+  const s = { userElo: 1000, rd: 350, userGames: 0 };
+  const d1 = store.rateGame(s, 1000, 1);
+  assert.ok(d1 > 100 && d1 < 250, 'first win moves a lot: ' + d1);
+  for (let i = 0; i < 30; i++) store.rateGame(s, s.userElo, i % 2);
+  const before = s.userElo;
+  const d2 = store.rateGame(s, s.userElo, 1);
+  assert.ok(d2 > 3 && d2 < 40, 'later win moves little: ' + d2);
+  assert.ok(s.rd < 120 && s.rd >= 50, 'rd shrinks: ' + s.rd);
+  assert.equal(s.userElo, before + d2);
+  const t = { userElo: 1200, rd: 100, userGames: 20 };
+  const up = store.rateGame({ ...t }, 1200, 1), down = store.rateGame({ ...t }, 1200, 0);
+  assert.equal(up, -down);
+  assert.equal(store.rateGame({ ...t }, 1200, 0.5), 0);
+  assert.ok(store.rateGame({ ...t }, 1800, 0) > -5, 'losing to a much stronger player costs little');
+});
+await test('profiles: separate settings, rename, delete', async () => {
+  const a = store.createProfile('Marta', 1100), b = store.createProfile('Luca', 500);
+  store.setActiveProfile(a); assert.equal(store.settings().userElo, 1100);
+  store.setActiveProfile(b); assert.equal(store.settings().userElo, 500); assert.equal(store.settings().playerName, 'Luca');
+  store.renameProfile(b, 'Luca B'); assert.equal(store.settings().playerName, 'Luca B'); assert.equal(store.activeProfile().name, 'Luca B');
+  assert.equal(store.settingsOf(a).playerName, 'Marta');
+});
+await test('accuracy: formula sane, real game analysed', async () => {
+  assert.equal(Math.round(winPct(0)), 50);
+  assert.ok(winPct(500) > 85 && winPct(-500) < 15);
+  assert.ok(moveAccuracy(60, 60) > 99);
+  assert.ok(moveAccuracy(80, 20) < 30);
+  const g = new Chess();
+  for (const m of ['e4', 'e5', 'Qh5', 'Nc6', 'Bc4', 'Nf6', 'Qxf7#']) g.move(m);
+  const an = makeAnalyser(engine, 8);
+  const black = await analysePlayer(g.history({ verbose: true }), 'b', an);
+  const white = await analysePlayer(g.history({ verbose: true }), 'w', an);
+  assert.ok(black.blunders >= 1, 'Nf6 is a blunder');
+  assert.ok(white.accuracy > black.accuracy, `white ${white.accuracy} > black ${black.accuracy}`);
 });
 
 if (process.argv.includes('--sim')) {

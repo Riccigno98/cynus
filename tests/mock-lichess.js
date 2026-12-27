@@ -39,5 +39,5 @@
     opponentMove: (uci) => { L.moves.push(uci); L.streams.game.push(state()); },
     end: (status, winner) => L.streams.game.push(state({ status, winner })),
   };
-  localStorage.setItem('lichess.token', 'lip_test');
+  localStorage.setItem(`lichess.token:${localStorage.getItem('activeProfile') || 'default'}`, 'lip_test');
 })();

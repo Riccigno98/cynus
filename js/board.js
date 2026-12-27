@@ -12,8 +12,9 @@ const FILES = 'abcdefgh';
 const pieceUrl = (p) => `assets/pieces/${p.color}${p.type.toUpperCase()}.svg`;
 
 export class Board {
-  constructor(el, { onMove, askPromotion } = {}) {
+  constructor(el, { onMove, askPromotion, onSquare } = {}) {
     this.el = el;
+    this.onSquare = onSquare; // tap callback when the board is not interactive (correction mode)
     this.onMove = onMove;
     this.askPromotion = askPromotion;
     this.sel = null;
@@ -22,7 +23,9 @@ export class Board {
     this.grid = this.el.firstChild;
     this.grid.addEventListener('click', (e) => {
       const sq = e.target.closest('.sq');
-      if (sq) this._tap(sq.dataset.sq);
+      if (!sq) return;
+      if (!this.state.interactive && this.onSquare) this.onSquare(sq.dataset.sq);
+      else this._tap(sq.dataset.sq);
     });
     this.render();
   }
