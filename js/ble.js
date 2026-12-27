@@ -30,15 +30,20 @@ export class CynusBLE extends Emitter {
     return typeof navigator !== 'undefined' && !!navigator.bluetooth;
   }
 
-  async requestAndConnect() {
+  // all=false: only devices that look like a Cynus (name "CYNUS-…", "CMR…" or
+  // advertising service 0xFFF0). all=true: every nearby BLE device (fallback).
+  async requestAndConnect({ all = false } = {}) {
     if (!CynusBLE.isSupported()) {
       const e = new Error('WEB_BLUETOOTH_UNSUPPORTED');
       throw e;
     }
-    const device = await navigator.bluetooth.requestDevice({
-      filters: [{ namePrefix: NAME_PREFIX }],
-      optionalServices: [SERVICE],
-    });
+    const opts = all
+      ? { acceptAllDevices: true, optionalServices: [SERVICE] }
+      : {
+          filters: [{ namePrefix: NAME_PREFIX }, { namePrefix: 'CYNUS' }, { namePrefix: 'Cynus' }, { namePrefix: 'CMR' }, { services: [SERVICE] }],
+          optionalServices: [SERVICE],
+        };
+    const device = await navigator.bluetooth.requestDevice(opts);
     this.device = device;
     device.removeEventListener('gattserverdisconnected', this.onGattDisconnected);
     device.addEventListener('gattserverdisconnected', this.onGattDisconnected);
@@ -49,7 +54,13 @@ export class CynusBLE extends Emitter {
   async connectGatt() {
     this.userDisconnect = false;
     const server = await this.device.gatt.connect();
-    const service = await server.getPrimaryService(SERVICE);
+    let service;
+    try {
+      service = await server.getPrimaryService(SERVICE);
+    } catch (e) {
+      try { this.device.gatt.disconnect(); } catch {}
+      throw new Error('NOT_A_CYNUS');
+    }
     const ch = await service.getCharacteristic(CHAR);
     ch.removeEventListener('characteristicvaluechanged', this.onNotify);
     ch.addEventListener('characteristicvaluechanged', this.onNotify);
@@ -57,6 +68,12 @@ export class CynusBLE extends Emitter {
     this.char = ch;
     this.buffer = '';
     this.connected = true;
+    this.lastTx = Date.now();
+    clearInterval(this.keepalive);
+    // Keep the link (and the robot) awake: the robot sleeps after ~10 idle minutes.
+    this.keepalive = setInterval(() => {
+      if (this.connected && Date.now() - this.lastTx > 18000) this.send('get robot status').catch(() => {});
+    }, 20000);
     log('ble', 'connected', this.device.name);
     this.emit('connected', this.device.name);
   }
@@ -77,6 +94,7 @@ export class CynusBLE extends Emitter {
 
   onGattDisconnected() {
     this.connected = false;
+    clearInterval(this.keepalive);
     this.char = null;
     log('ble', 'disconnected');
     this.emit('disconnected', { user: this.userDisconnect });
@@ -120,6 +138,7 @@ export class CynusBLE extends Emitter {
   async _write(line) {
     if (!this.char || !this.connected) throw new Error('NOT_CONNECTED');
     log('ble', '>>', line.trim());
+    this.lastTx = Date.now();
     const bytes = this.encoder.encode(line);
     const write = (b) =>
       this.char.writeValueWithoutResponse ? this.char.writeValueWithoutResponse(b) : this.char.writeValue(b);

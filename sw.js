@@ -1,5 +1,5 @@
 // Offline cache. Bump VERSION on every deploy.
-const VERSION = 'cynus-v1.0.0';
+const VERSION = 'cynus-v1.0.1';
 const ASSETS = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/ble.js', 'js/board.js', 'js/book.js', 'js/chessutil.js', 'js/cynus.js', 'js/engine.js',

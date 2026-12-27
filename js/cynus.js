@@ -54,8 +54,8 @@ export class CynusRobot extends Emitter {
   get connected() { return this.ble.connected; }
   static isSupported() { return CynusBLE.isSupported(); }
 
-  async connect() {
-    const name = await this.ble.requestAndConnect();
+  async connect(opts) {
+    const name = await this.ble.requestAndConnect(opts);
     await sleep(400);
     this.refreshInfo().catch(() => {});
     return name;

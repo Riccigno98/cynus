@@ -10,7 +10,7 @@ import * as store from './store.js';
 import { I } from './icons.js';
 import { esc, fmtClock, logLines, onLog, sleep, log } from './util.js';
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.0.1';
 const BLUEFY_URL = 'https://apps.apple.com/app/id1492822055';
 
 // ------------------------------------------------------------------ state
@@ -110,19 +110,40 @@ const avatar = (name, color, cls = '') => `<div class="avatar ${cls}" style="bac
 const go = (h) => { location.hash = h; };
 
 // ------------------------------------------------------------------ robot
-async function connectRobot() {
+async function connectRobot(opts = {}) {
   if (!CynusRobot.isSupported()) { showBluetoothHelp(); return false; }
   S.connecting = true; render();
   try {
-    const name = await S.robot.connect();
+    const name = await S.robot.connect(opts);
     toast(`Collegato a ${name}`);
     S.robot.setVolume(S.settings.volume).catch(() => {});
     return true;
   } catch (e) {
-    if (e.name !== 'NotFoundError') toast('Connessione non riuscita: ' + e.message);
+    log('ble', 'connect error', e.name, e.message);
+    if (e.message === 'NOT_A_CYNUS') toast('Quel dispositivo non è un robot Cynus. Riprova e scegli il robot.', 5000);
+    // NotFoundError = list empty or closed by the user → explain what to check
+    else showConnectHelp(e.name === 'NotFoundError' ? null : e.message);
     return false;
   } finally { S.connecting = false; render(); }
 }
+function showConnectHelp(err) {
+  openSheet(`<h2>Non trovo il robot?</h2>
+    ${err ? `<p class="small" style="color:var(--red)">Errore: ${esc(err)}</p>` : ''}
+    <ol class="small" style="line-height:1.6;padding-left:18px;color:var(--text)">
+      <li><b>Chiudi del tutto l’app ufficiale Cynus</b>: scorri dal basso verso l’alto, tienila e spingila via. Il robot accetta <b>un solo collegamento alla volta</b>: se l’app ufficiale è collegata, il robot diventa invisibile per tutti gli altri.</li>
+      <li><b>Spegni e riaccendi il robot</b>, aspetta che lo schermo mostri la faccina.</li>
+      <li>Usa <b>Bluefy</b> (non Safari). In Impostazioni iPhone → Bluefy, verifica che <b>Bluetooth</b> sia attivo.</li>
+      <li>È normale che il robot <b>non compaia</b> in Impostazioni → Bluetooth dell’iPhone: quella lista mostra solo cuffie, casse e simili, non i dispositivi “Bluetooth Low Energy” come il Cynus.</li>
+      <li>Tieni il telefono vicino al robot (meno di 2 metri).</li>
+    </ol>
+    <div class="btn-row mt"><button class="btn primary" data-x="retry">${I.bt} Riprova</button><button class="btn" data-x="all">Mostra tutti</button></div>
+    <p class="tiny dim mt">“Mostra tutti” elenca ogni dispositivo Bluetooth vicino: scegli quello che inizia con CYNUS o CMR.</p>`,
+  (el) => {
+    el.querySelector('[data-x=retry]').onclick = () => { closeSheet(); connectRobot(); };
+    el.querySelector('[data-x=all]').onclick = () => { closeSheet(); connectRobot({ all: true }); };
+  });
+}
+
 function showBluetoothHelp() {
   openSheet(`<h2>Bluetooth non disponibile</h2>
     <p>Safari e Chrome su iPhone non permettono alle pagine web di usare il Bluetooth. Per collegare il Cynus apri questa app in <b>Bluefy</b>, un browser gratuito che supporta Web Bluetooth.</p>
@@ -149,7 +170,7 @@ function robotCard() {
     <div class="robot-dot ${on ? 'on' : S.connecting ? 'wait' : ''}">${I.robot}</div>
     <div class="grow"><div style="font-weight:650">${esc(r.name || 'Robot Cynus')}</div><div class="small muted">${sub}</div></div>
     ${on ? `<button class="btn sm" data-act="robot-page">Gestisci</button>` : `<button class="btn sm primary" data-act="connect" ${S.connecting ? 'disabled' : ''}>${I.bt} Collega</button>`}
-  </div>`;
+  </div>${on ? '' : `<button class="small muted" style="display:block;margin:8px 4px 0;text-decoration:underline" data-act="connect-help">Non trovi il robot?</button>`}`;
 }
 
 // ------------------------------------------------------------------ router
@@ -203,6 +224,7 @@ const SCREENS = {};
 const AFTER = {};
 const ACTIONS = {
   connect: () => connectRobot(),
+  'connect-help': () => showConnectHelp(null),
   disconnect: () => { S.robot.disconnect(); render(); },
   'robot-page': () => go('robot'),
   go: (h) => go(h),
@@ -910,7 +932,12 @@ async function boot() {
   render();
   // warm up the engine in the background so the first move is fast
   setTimeout(() => eng().ready.catch((e) => log('engine', 'failed', e.message)), 800);
-  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    // when a new version is deployed, reload once so the phone runs the latest code
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !S.session) location.reload(); });
+    navigator.serviceWorker.register('sw.js').then((r) => r.update()).catch(() => {});
+  }
 }
 window.addEventListener('error', (e) => log('error', e.message));
 window.addEventListener('unhandledrejection', (e) => log('error', String(e.reason?.message || e.reason)));
