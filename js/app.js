@@ -14,7 +14,7 @@ import { paramsForElo } from './human.js';
 import { makeAnalyser, analysePlayer } from './analysis.js';
 import { esc, fmtClock, logLines, onLog, sleep, log } from './util.js';
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 const BLUEFY_URL = 'https://apps.apple.com/app/id1492822055';
 
 // ------------------------------------------------------------------ state
@@ -191,7 +191,7 @@ const TABS = [
   { id: 'robot', label: 'Robot', icon: I.robot },
 ];
 function renderTabs(name) {
-  const hide = name === 'game';
+  const hide = name === 'game' || name === 'welcome' || !store.activeProfile();
   $tabs.style.display = hide ? 'none' : '';
   const active = { opponents: 'home', setup: route().args[0] === 'pupil' ? 'pupil' : 'home', settings: 'robot', history: 'home', chesscom: 'online' }[name] || name;
   $tabs.innerHTML = TABS.map((t) => `<button class="${t.id === active ? 'on' : ''}" data-tab="${t.id}">${t.icon}<span>${t.label}</span></button>`).join('');
